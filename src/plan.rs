@@ -1,14 +1,8 @@
-//! Build one ordered plan for all inputs. No plan can be applied after the
-//! fact: apply_configs always inspects the current filesystem.
-use super::{
-    identity_key, inspect_destination, link_applies_to_current_host, path_identity,
-    protected_paths, symlink_backup_target, DotConf, LinkPreview, LinkPreviewState, LinkScope,
-    Scope,
-};
-use crate::display::Printable;
-use anyhow::{bail, Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+//! Select links in application order and capture the filesystem state once.
+use crate::inspect::inspect_destination;
+use crate::{DotConf, LinkConfig, LinkPreview, LinkPreviewState, LinkScope, Scope};
+use anyhow::{anyhow, Context, Result};
+use std::path::PathBuf;
 
 /// The result of previewing one or more configurations together.
 #[derive(Debug, Default)]
@@ -99,212 +93,101 @@ impl DotConf {
         );
         Ok(plan)
     }
-
-    /// Apply a group of configurations in system-first order. Preflight all
-    /// selected links before the first write. Later runtime errors do not undo
-    /// changes already made to earlier links.
-    pub fn apply_configs(configs: &[&Self], scope: Scope) -> Result<()> {
-        let plan = Self::plan(configs, scope)?;
-        let mut blockers = Vec::new();
-        for item in &plan.links {
-            if let Err(error) = item.preview.ensure_applicable() {
-                let config = configs[item.config_index];
-                let label = config
-                    .config_file
-                    .as_ref()
-                    .map(|file| format!("{}: ", file.printable()))
-                    .unwrap_or_default();
-                blockers.push(format!("  {label}{error:#}"));
-            }
-        }
-        if !blockers.is_empty() {
-            bail!(
-                "no files changed. Resolve the following before applying:\n{}",
-                blockers.join("\n")
-            );
-        }
-        for skipped in &plan.skipped {
-            log::info!(
-                "skipped {} (host filter: {})",
-                skipped.source.printable(),
-                skipped.hosts.join(", ").printable()
-            );
-        }
-        for item in &plan.links {
-            let config = configs[item.config_index];
-            config.apply_link(&item.preview).with_context(|| {
-                let file = config
-                    .config_file
-                    .as_ref()
-                    .map(|path| format!(" in {}", path.printable()))
-                    .unwrap_or_default();
-                format!("applying {}{file}", item.preview.destination.printable())
-            })?;
-        }
-        Ok(())
-    }
 }
 
-type Destinations<'a> = BTreeMap<PathBuf, &'a PlannedLink>;
-
-impl LinkPlan {
-    fn validate(&self, configs: &[&DotConf]) -> Result<()> {
-        if self.links.is_empty() {
-            return Ok(());
-        }
-        let mut destinations = Destinations::new();
-        for item in &self.links {
-            let destination = &item.preview.destination;
-            let id = identity_key(path_identity(destination)?);
-            if id.parent().is_none() {
-                bail!("cannot replace filesystem root {}", destination.printable());
-            }
-            if let Some(previous) = destinations.insert(id, item) {
-                let describe = |link: &PlannedLink| {
-                    let config = configs[link.config_index]
-                        .config_file
-                        .as_ref()
-                        .map(|file| format!(" in {}", file.printable()))
-                        .unwrap_or_default();
-                    format!("{}{config}", link.preview.source.printable())
-                };
-                bail!(
-                    "destination {} is configured more than once ({} and {})",
-                    destination.printable(),
-                    describe(previous),
-                    describe(item)
-                );
-            }
-        }
-        for (id, item) in &destinations {
-            if let Some(parent) = id.ancestors().skip(1).find_map(|p| destinations.get(p)) {
-                bail!(
-                    "overlapping destinations: {} and {}",
-                    parent.preview.destination.printable(),
-                    item.preview.destination.printable()
-                );
-            }
-        }
-
-        // Look up the ancestors of each dependency in the destination index.
-        // Comparing every destination with every dependency is quadratic.
-        let mut checked = BTreeSet::new();
-        let mut protect = |kind, path: &Path| -> Result<()> {
-            if checked.insert(path.to_owned()) {
-                for dependency in protected_paths(path)? {
-                    check_dependency(&destinations, kind, path, &dependency)?;
-                }
-            }
-            Ok(())
-        };
-        for config in configs {
-            if let Some(file) = &config.config_file {
-                protect("config file", file)?;
-            }
-        }
-        if let Some(home) = home::home_dir().filter(|path| path.is_absolute()) {
-            protect("home directory", &home)?;
-        }
-        protect("working directory", &std::env::current_dir()?)?;
-        for item in &self.links {
-            let link = &item.preview;
-            protect(
-                "backup directory",
-                &configs[item.config_index].backup_directory,
-            )?;
-            protect("source", &link.source)?;
-            protect(
-                "destination parent",
-                link.destination
-                    .parent()
-                    .context("destination has no parent")?,
-            )?;
-            if link.state == LinkPreviewState::Unchanged {
-                // A currently correct link can resolve through a different
-                // destination that this same plan intends to replace.
-                let target = symlink_backup_target(&link.destination)?;
-                for dependency in protected_paths(&target)? {
-                    check_dependency(
-                        &destinations,
-                        "unchanged link",
-                        &link.destination,
-                        &dependency,
-                    )?;
-                }
-            }
-        }
-        check_directory_cycles(&destinations)
-    }
+fn current_hostname() -> Result<String> {
+    hostname::get()
+        .context("failed reading hostname")?
+        .into_string()
+        .map_err(|hostname| {
+            anyhow!(
+                "hostname is not valid UTF-8: {}",
+                hostname.to_string_lossy()
+            )
+        })
 }
 
-fn check_dependency(
-    destinations: &Destinations<'_>,
-    kind: &str,
-    path: &Path,
-    dependency: &Path,
-) -> Result<()> {
-    for ancestor in dependency.ancestors() {
-        if let Some(item) = destinations.get(ancestor) {
-            let original = &item.preview.destination;
-            if kind == "source" && identity_key(path_identity(path)?) == ancestor {
-                bail!(
-                    "source and destination are the same path: {}",
-                    original.printable()
-                );
-            }
-            if kind == "unchanged link" && item.preview.state == LinkPreviewState::Unchanged {
-                continue;
-            }
-            bail!(
-                "destination {} would move or retarget {} {}",
-                original.printable(),
-                kind,
-                path.printable()
-            );
+fn host_matches(hosts: &[String], current_host: &str) -> bool {
+    let (current_short, _) = hostname_parts(current_host);
+
+    hosts.iter().any(|host| {
+        let (_, host_is_fqdn) = hostname_parts(host);
+        if host_is_fqdn {
+            host.eq_ignore_ascii_case(current_host)
+        } else {
+            host.eq_ignore_ascii_case(current_short)
         }
-    }
-    Ok(())
+    })
 }
 
-// A link inside B pointing to A and one inside A pointing to B are unsafe
-// together even though neither is recursive in isolation. Topologically remove
-// sources with no incoming links. A non-empty remainder contains a cycle.
-fn check_directory_cycles(destinations: &Destinations<'_>) -> Result<()> {
-    let mut dirs = BTreeMap::new();
-    let mut links = Vec::new();
-    for (destination, item) in destinations {
-        let link = &item.preview;
-        if link.source.is_dir() && !matches!(link.state, LinkPreviewState::Blocked { .. }) {
-            let source = identity_key(link.source.canonicalize()?);
-            let index = dirs.len();
-            let index = *dirs.entry(source).or_insert(index);
-            links.push((destination, index));
-        }
+fn hostname_parts(hostname: &str) -> (&str, bool) {
+    hostname
+        .split_once('.')
+        .map_or((hostname, false), |(short, _)| (short, true))
+}
+
+fn link_applies_to_current_host(
+    link: &LinkConfig,
+    current_host: &mut Option<String>,
+) -> Result<bool> {
+    if link.hosts.is_empty() {
+        return Ok(true);
     }
-    let mut incoming = vec![0; dirs.len()];
-    let mut outgoing = vec![Vec::new(); dirs.len()];
-    for (destination, source) in links {
-        for parent in destination.ancestors().skip(1) {
-            if let Some(&container) = dirs.get(parent) {
-                outgoing[container].push(source);
-                incoming[source] += 1;
-            }
-        }
+    if current_host.is_none() {
+        *current_host = Some(current_hostname()?);
     }
-    let mut ready: Vec<_> = (0..dirs.len()).filter(|&i| incoming[i] == 0).collect();
-    while let Some(i) = ready.pop() {
-        for &next in &outgoing[i] {
-            incoming[next] -= 1;
-            if incoming[next] == 0 {
-                ready.push(next);
-            }
-        }
+    let hostname = current_host.as_deref().expect("hostname was initialized");
+    Ok(host_matches(&link.hosts, hostname))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    #[test]
+    fn host_matching_accepts_short_and_fully_qualified_forms() {
+        assert!(host_matches(
+            &[String::from("workstation")],
+            "workstation.example.test"
+        ));
+        assert!(host_matches(
+            &[String::from("workstation.example.test")],
+            "workstation.example.test"
+        ));
+        assert!(host_matches(
+            &[String::from("WORKSTATION")],
+            "workstation.example.test"
+        ));
+        assert!(!host_matches(
+            &[String::from("workstation.example.test")],
+            "workstation"
+        ));
+        assert!(host_matches(&[String::from("workstation")], "workstation"));
+        assert!(!host_matches(
+            &[String::from("workstation.other.test")],
+            "workstation.example.test"
+        ));
     }
-    if let Some((path, _)) = dirs.iter().find(|(_, &i)| incoming[i] > 0) {
-        bail!(
-            "directory cycle in configured links reachable through {}",
-            path.printable()
+
+    #[test]
+    fn preview_respects_host_filters() {
+        let mut symlinks = BTreeMap::new();
+        symlinks.insert(
+            PathBuf::from("/definitely/missing/source"),
+            LinkConfig {
+                destinations: vec![PathBuf::from("/definitely/missing/destination")],
+                hosts: vec![String::from("definitely-not-this-host.invalid")],
+            },
         );
+        let config = DotConf {
+            config_file: None,
+            backup_directory: PathBuf::from("/tmp/dot-conf-backups"),
+            symlinks,
+            sys_symlinks: BTreeMap::new(),
+        };
+
+        let previews = config.preview(Scope::User).unwrap();
+
+        assert!(previews.is_empty());
     }
-    Ok(())
 }

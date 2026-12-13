@@ -227,7 +227,7 @@ impl Layout {
             usize::MAX
         };
         let home = if terminal && !verbose {
-            home::home_dir().filter(|p| p.is_absolute() && p.parent().is_some())
+            std::env::home_dir().filter(|p| p.is_absolute() && p.parent().is_some())
         } else {
             None
         };

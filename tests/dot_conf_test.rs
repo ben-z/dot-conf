@@ -371,3 +371,29 @@ fn quoted_scalar_names_remain_valid_paths() {
         .path();
     assert_eq!(fs::read_to_string(backup).unwrap(), "old");
 }
+
+#[cfg(windows)]
+#[test]
+fn a_dangling_directory_symlink_stays_a_directory_link_in_the_backup() {
+    use std::os::windows::fs::{symlink_dir, FileTypeExt};
+    let f = Fixture::empty();
+    f.write("source", "file");
+    fs::create_dir(f.path("home")).unwrap();
+    symlink_dir("missing", f.path("home/link")).unwrap();
+    config(&f, "symlinks:\n  source: link")
+        .apply(Scope::User)
+        .unwrap();
+    let backup = only_backup(&f);
+    assert!(backup
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink_dir());
+    assert_eq!(fs::read_link(backup).unwrap(), f.path("home/missing"));
+    assert!(f
+        .path("home/link")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink_file());
+}

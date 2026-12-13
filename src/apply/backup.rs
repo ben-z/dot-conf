@@ -1,6 +1,8 @@
 //! Replacement and recovery for one directory entry at a time.
-use super::{create_symlink, symlink_backup_target, LinkPreview, LinkPreviewState};
+use super::create_symlink;
 use crate::display::Printable;
+use crate::paths::resolve_target;
+use crate::{LinkPreview, LinkPreviewState};
 use anyhow::{bail, Context, Result};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -24,7 +26,7 @@ pub(super) fn replace(backup_directory: &Path, link: &LinkPreview, parent: &Path
         .tempdir_in(parent)
         .with_context(|| format!("cannot stage a link in {}", parent.printable()))?;
     let staged = stage.path().join("link");
-    create_symlink(&link.source, &staged)?;
+    create_symlink(&link.source, &staged, None)?;
 
     let backup = unique_backup_path(backup_directory, &link.destination)?;
     install_replacement(link, &backup, &staged)
@@ -35,7 +37,7 @@ enum Saved {
     Directory,
     Symlink {
         original_target: PathBuf,
-        kind: SymlinkKind,
+        kind: fs::FileType,
     },
 }
 
@@ -79,12 +81,13 @@ fn save(link: &LinkPreview, backup: &Path) -> Result<Saved> {
             rename_new(destination, backup)?;
             Ok(Saved::Directory)
         }
-        LinkPreviewState::ReplaceSymlink { target, .. }
-            if metadata.is_symlink() && symlink_backup_target(destination)? == *target =>
-        {
+        LinkPreviewState::ReplaceSymlink { target, .. } if metadata.is_symlink() => {
             let original_target = fs::read_link(destination)?;
-            let kind = symlink_kind(&metadata);
-            create_symlink_with_kind(target, backup, kind)?;
+            if resolve_target(destination, &original_target) != *target {
+                bail!("symlink changed during planning. Review it with --dry-run");
+            }
+            let kind = metadata.file_type();
+            create_symlink(target, backup, Some(kind))?;
             remove_symlink(destination, kind)?;
             Ok(Saved::Symlink {
                 original_target,
@@ -104,8 +107,14 @@ impl Saved {
                 original_target,
                 kind,
             } => {
-                create_symlink_with_kind(&original_target, destination, kind)?;
-                remove_symlink(backup, kind)
+                create_symlink(&original_target, destination, Some(kind))?;
+                if let Err(err) = remove_symlink(backup, kind) {
+                    log::warn!(
+                        "could not remove redundant backup {}: {err}",
+                        backup.printable()
+                    );
+                }
+                Ok(())
             }
         }
     }
@@ -177,14 +186,14 @@ fn move_file(source: &Path, destination: &Path) -> Result<()> {
     }
     // Copy into a private temporary file. Partial data is never published as
     // a backup and a late collision cannot truncate someone else's file.
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut input = options.open(source)?;
+    let mut input = {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        fs::File::from(open(source, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let mut input = fs::File::open(source)?;
     let metadata = input.metadata()?;
     if !metadata.is_file() {
         bail!("{} is no longer a regular file", source.printable());
@@ -285,53 +294,12 @@ fn path_hash(path: &Path) -> u64 {
     hasher.finish()
 }
 
-#[derive(Clone, Copy)]
-enum SymlinkKind {
-    File,
+fn remove_symlink(path: &Path, _kind: fs::FileType) -> io::Result<()> {
     #[cfg(windows)]
-    Dir,
-}
-
-#[cfg(windows)]
-fn symlink_kind(metadata: &fs::Metadata) -> SymlinkKind {
-    use std::os::windows::fs::FileTypeExt;
-
-    if metadata.file_type().is_symlink_dir() {
-        SymlinkKind::Dir
-    } else {
-        SymlinkKind::File
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&_kind) {
+        return fs::remove_dir(path);
     }
-}
-
-#[cfg(not(windows))]
-fn symlink_kind(_metadata: &fs::Metadata) -> SymlinkKind {
-    SymlinkKind::File
-}
-
-fn create_symlink_with_kind(source: &Path, destination: &Path, kind: SymlinkKind) -> Result<()> {
-    let result = match kind {
-        SymlinkKind::File => symlink::symlink_file(source, destination),
-        #[cfg(windows)]
-        SymlinkKind::Dir => symlink::symlink_dir(source, destination),
-    };
-    result.with_context(|| {
-        format!(
-            "failed to create symlink {} -> {}",
-            destination.printable(),
-            source.printable()
-        )
-    })
-}
-
-fn remove_symlink(path: &Path, kind: SymlinkKind) -> Result<()> {
-    // The existing link metadata carries the Windows file/dir distinction even
-    // for dangling links, so reuse it instead of probing the target.
-    let result = match kind {
-        SymlinkKind::File => symlink::remove_symlink_file(path),
-        #[cfg(windows)]
-        SymlinkKind::Dir => symlink::remove_symlink_dir(path),
-    };
-    result.with_context(|| format!("failed removing {}", path.printable()))
+    fs::remove_file(path)
 }
 
 #[cfg(test)]

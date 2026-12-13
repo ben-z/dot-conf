@@ -12,21 +12,18 @@ anstream = "1"
 anyhow = "1.0.103"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "regex"] }
-home = "0.5.12"
 hostname = "0.4"
-libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 serde_json = "1.0.157"
-symlink = "0.1.0"
 tempfile = "3.27"
 terminal_size = "0.4"
 time = { version = "0.3", features = ["formatting"] }
 unicode-width = "0.2"
 
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

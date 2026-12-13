@@ -163,7 +163,7 @@ fn dry_run_accepts_symlinked_backup_directory() {
 #[test]
 fn dry_run_fails_when_backup_directory_lacks_search_permission() {
     use std::os::unix::fs::PermissionsExt;
-    if unsafe { libc::geteuid() } == 0 {
+    if rustix::process::geteuid().is_root() {
         return;
     }
     let f = vimrc();

@@ -74,46 +74,49 @@ jobs:
         run: |
           Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath ${{ matrix.archive }}
 
-      - name: Verify packaged binary (unix)
-        if: runner.os != 'Windows'
+      - name: Check archive and create checksum
         shell: bash
-        run: |
-          dir="$(mktemp -d)"
-          tar -xzf ${{ matrix.archive }} -C "$dir"
-          test -x "$dir/dot-conf"
-          cmp target/${{ matrix.target }}/release/dot-conf "$dir/dot-conf"
-          cd "$dir"
-          # An Intel macOS archive may be cross-compiled on Apple silicon.
-          case "$RUNNER_ARCH:${{ matrix.target }}" in
-            X64:x86_64-*|ARM64:aarch64-*)
-              ./dot-conf --init
-              ./dot-conf --check dot-conf.yaml
-              ;;
-          esac
-
-      - name: Verify packaged binary (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
-          Expand-Archive ${{ matrix.archive }} -DestinationPath $dir
-          Set-Location $dir
-          .\dot-conf.exe --init
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\dot-conf.exe --check dot-conf.yaml
-
-      - name: Create checksum (unix)
-        if: runner.os != 'Windows'
-        run: shasum -a 256 ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
-
-      - name: Create checksum (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
         env:
           ARCHIVE: ${{ matrix.archive }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 $env:ARCHIVE).Hash.ToLower()
-          "$hash  $env:ARCHIVE" | Out-File -Encoding ascii "$env:ARCHIVE.sha256"
+          dir="$(mktemp -d)"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            unzip -q "$ARCHIVE" -d "$dir"
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            tar -xzf "$ARCHIVE" -C "$dir"
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+          test -x "$dir/$BIN"
+          cmp "target/$TARGET/release/$BIN" "$dir/$BIN"
+
+          # Intel archives on Apple silicon need Rosetta to run.
+          if [[ "$RUNNER_ARCH:$TARGET" == ARM64:x86_64-apple-darwin ]] &&
+             ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Archive checked. Skipping execution because Rosetta is unavailable."
+            exit 0
+          fi
+          cd "$dir"
+          "./$BIN" --init
+          "./$BIN" --check dot-conf.yaml
+          printf 'backup_directory: backups\nsymlinks:\n  source: target\n' > dot-conf.yaml
+          echo new > source
+          echo old > target
+          status=0
+          "./$BIN" --check dot-conf.yaml || status=$?
+          test "$status" = 3
+          test "$(cat target)" = old
+          test ! -e backups
+          "./$BIN" -v dot-conf.yaml
+          "./$BIN" --check dot-conf.yaml
+          "./$BIN" dot-conf.yaml
+          echo updated > source
+          test "$(cat target)" = updated
+          set -- backups/*.bak
+          test "$#" = 1
+          test "$(cat "$1")" = old
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v6

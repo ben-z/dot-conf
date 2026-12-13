@@ -6,13 +6,13 @@ Manage dotfiles with one YAML file. `dot-conf` creates symlinks, backs up anythi
 
 ## Quick start
 
-From the directory that holds your dotfiles, create a starter config.
+These commands use the current source. If your installed version lacks `--init` or `--check`, [install with Cargo](#cargo). From the directory that holds your dotfiles, create a starter config.
 
 ```sh
 dot-conf --init
 ```
 
-This creates `dot-conf.yaml` with commented examples and no active links. It never overwrites an existing file. Use `--init work.yaml` for a different name. If your installed release predates `--init`, you can create the file by hand or [install the current source with Cargo](#cargo).
+This creates `dot-conf.yaml` with commented examples and no active links. It never overwrites an existing file. Use `--init work.yaml` for a different name.
 
 If your repository contains a file named `.vimrc`, edit the YAML to enable one link.
 
@@ -196,7 +196,17 @@ bash -n scripts/install.sh
 shellcheck scripts/install.sh
 ```
 
-Install the RustSec checker with `cargo install cargo-audit --locked`. The tests use isolated directories and local installer fixtures. CI runs tests on Linux, macOS and Windows and checks the minimum Rust version. Installer tests run on Unix. Pull requests and pushes to `master` build and extract all five release archives. On runners with a matching architecture, CI also uses the packaged binary to create and check a starter config. Version tags such as `v0.1.1` also run CI and verify the checksums before publishing to GitHub Releases.
+Install the RustSec checker with `cargo install cargo-audit --locked`. The tests use isolated directories and local installer fixtures. CI runs tests on Linux, macOS and Windows and checks the minimum Rust version. Installer tests run on Unix.
+
+Pull requests and pushes to `master` build and extract all five release archives. Where the runner can execute the binary, CI creates a starter file, checks for drift, replaces an existing file and verifies the link and backup after a second run. Version tags such as `v0.1.1` also run CI and verify the checksums before publishing to GitHub Releases.
+
+### How a run works
+
+The [library](src/lib.rs) owns all filesystem decisions. The [CLI](src/main.rs) selects a mode and [formats the result](src/report.rs).
+
+1. [Configuration](src/config.rs) turns all three YAML forms into the same set of sources and destinations. [Path handling](src/paths.rs) resolves their bases and identifies aliases.
+2. [Planning](src/plan.rs) selects links by scope and host, then [inspects each destination](src/inspect.rs). [Validation](src/validate.rs) checks the combined plan for conflicts across inputs.
+3. Preview, check and JSON stop here. [Apply](src/apply.rs) builds a fresh plan, stops on any blocker and rechecks each entry before writing. [Replacement and recovery](src/apply/backup.rs) operate on one entry at a time.
 
 ## License
 

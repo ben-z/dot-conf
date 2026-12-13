@@ -253,7 +253,7 @@ fn tampered_archive_preserves_installed_binary() {
     .unwrap();
     let output = installer.command("Linux", "x86_64").output().unwrap();
     installer.assert_preserved(&output);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("FAILED"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SHA-256 checksum failed"));
 }
 
 #[test]
@@ -344,7 +344,12 @@ fn shasum_fallback_handles_a_crlf_checksum_and_a_path_already_in_path() {
         .join("download")
         .join(format!("{}.sha256", installer.archive));
     let line = fs::read_to_string(&checksum).unwrap();
-    fs::write(&checksum, line.replace('\n', "\r\n")).unwrap();
+    let (hash, entry) = line.split_once(' ').unwrap();
+    fs::write(
+        &checksum,
+        format!("{} {}\r\n", hash.to_uppercase(), entry.trim_end()),
+    )
+    .unwrap();
 
     // Build a minimal PATH to exercise the macOS verifier even on hosts
     // where the GNU verifier normally wins.

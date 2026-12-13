@@ -22,15 +22,15 @@ cleanup() {
 }
 
 install_dot_conf() {
-  local tool os arch target install_dir destination archive url line pattern
+  local tool os arch target install_dir destination archive url line pattern expected actual
   local -a checksum
   for tool in uname curl tar mktemp install mkdir mv rm; do
     command -v "$tool" >/dev/null || die "Required command not found: $tool"
   done
   if command -v sha256sum >/dev/null; then
-    checksum=(sha256sum --check)
+    checksum=(sha256sum)
   elif command -v shasum >/dev/null; then
-    checksum=(shasum -a 256 -c)
+    checksum=(shasum -a 256)
   else
     die "Required command not found: sha256sum or shasum"
   fi
@@ -78,10 +78,12 @@ install_dot_conf() {
   if [[ ! "$line" =~ $pattern ]] || [[ "${BASH_REMATCH[2]}" != "$archive" ]]; then
     die "Expected a single SHA-256 checksum for $archive."
   fi
-  (
-    cd "$tmp_dir" || exit 1
-    printf '%s  %s\n' "${BASH_REMATCH[1]}" "$archive" | "${checksum[@]}"
-  ) || die "SHA-256 checksum failed for $archive. The installed binary was left untouched."
+  # BSD and GNU sha256sum have different verification options. Both can
+  # hash stdin, so the verifier never has to parse the downloaded manifest.
+  expected="${BASH_REMATCH[1]}"
+  actual="$("${checksum[@]}" < "$tmp_dir/$archive")" || die "Could not hash $archive."
+  (shopt -s nocasematch && [[ "${actual%% *}" == "$expected" ]]) ||
+    die "SHA-256 checksum failed for $archive. The installed binary was left untouched."
 
   tar -xzf "$tmp_dir/$archive" -C "$tmp_dir" "$BIN_NAME" || die "Cannot extract $BIN_NAME from $archive."
   if [[ ! -f "$tmp_dir/$BIN_NAME" || ! -x "$tmp_dir/$BIN_NAME" || -L "$tmp_dir/$BIN_NAME" ]]; then

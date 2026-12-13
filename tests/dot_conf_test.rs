@@ -26,6 +26,48 @@ use std::os::unix::fs::symlink as file_link;
 use std::os::windows::fs::symlink_file as file_link;
 
 #[test]
+fn library_validation_checks_cross_file_conflicts_in_the_selected_scope() {
+    let f = Fixture::empty();
+    f.write("a", "one");
+    f.write("b", "two");
+    let first = config(&f, "symlinks:\n  a: target");
+    let second = config(&f, "sys_symlinks:\n  b: target");
+    let configs = [&first, &second];
+    let before = snapshot(f.root());
+    DotConf::validate_configs(&configs, Scope::User).unwrap();
+    DotConf::validate_configs(&configs, Scope::Sys).unwrap();
+    assert!(DotConf::validate_configs(&configs, Scope::All).is_err());
+    assert!(DotConf::plan(&configs, Scope::All).is_err());
+    assert!(DotConf::apply_configs(&configs, Scope::All).is_err());
+    assert_eq!(snapshot(f.root()), before);
+}
+
+#[test]
+fn applying_configs_rechecks_the_filesystem_after_a_valid_plan() {
+    let f = Fixture::empty();
+    f.write("user", "new");
+    f.write("system", "new");
+    f.write("home/first", "old");
+    let user = config(&f, "symlinks:\n  user: second");
+    let system = config(&f, "sys_symlinks:\n  system: first");
+    let configs = [&user, &system];
+    let plan = DotConf::plan(&configs, Scope::All).unwrap();
+    assert!(plan.blockers().next().is_none());
+    assert!(plan.hostname.is_none());
+    assert_eq!(plan.links[0].config_index, 1);
+    assert_eq!(plan.links[1].config_index, 0);
+
+    fs::rename(f.path("user"), f.path("moved")).unwrap();
+    let before = snapshot(f.root());
+    let next = DotConf::plan(&configs, Scope::All).unwrap();
+    let mut blockers = next.blockers();
+    assert_eq!(blockers.next().unwrap().0, 0);
+    assert!(blockers.next().is_none());
+    assert!(DotConf::apply_configs(&configs, Scope::All).is_err());
+    assert_eq!(snapshot(f.root()), before);
+}
+
+#[test]
 fn loads_and_applies_basic_config() {
     let f = Fixture::empty();
     let vim = f.write("repo/.vimrc", "set nu");

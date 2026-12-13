@@ -9,10 +9,8 @@ use std::path::{Path, PathBuf};
 type Destinations<'a> = BTreeMap<PathBuf, &'a PlannedLink>;
 
 impl LinkPlan {
-    pub(super) fn validate(&self, configs: &[&DotConf]) -> Result<()> {
-        if self.links.is_empty() {
-            return Ok(());
-        }
+    // Index the entries that would be replaced, not their symlink targets.
+    fn destination_index(&self, configs: &[&DotConf]) -> Result<Destinations<'_>> {
         let mut destinations = Destinations::new();
         for item in &self.links {
             let destination = &item.preview.destination;
@@ -52,7 +50,14 @@ impl LinkPlan {
                 );
             }
         }
+        Ok(destinations)
+    }
 
+    pub(super) fn validate(&self, configs: &[&DotConf]) -> Result<()> {
+        let mut destinations = self.destination_index(configs)?;
+        if destinations.is_empty() {
+            return Ok(());
+        }
         let mut checked = BTreeSet::new();
         let mut protect = |path: &Path, purpose| -> Result<()> {
             if let Some(conflict) = first_conflict(path, &destinations, &mut checked)? {

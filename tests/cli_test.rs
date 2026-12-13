@@ -430,6 +430,32 @@ fn nested_non_directories_are_reported_alongside_other_blockers() {
 
 #[cfg(unix)]
 #[test]
+fn unreadable_dependencies_do_not_hide_other_rows() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::empty();
+    f.write("source", "new");
+    f.write("target", "old");
+    symlink("missing-folder", f.path("broken")).unwrap();
+    symlink("loop", f.path("loop")).unwrap();
+    f.write(
+        "links.yaml",
+        "backup_directory: backups\nsymlinks:\n  source: [broken/one, loop/two, absent/../five, valid]\n  missing: three\n  loop/file: four\n",
+    );
+    f.config("replace.yaml", "broken/saved", &[("source", "target")]);
+    let before = snapshot(f.root());
+    let output = f.run(&["--check", "--json", "links.yaml", "replace.yaml"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{json}");
+    assert_eq!(json["summary"]["blocked"], 5, "{json}");
+    assert_eq!(json["summary"]["missing"], 1);
+    assert_eq!(json["summary"]["create"], 1);
+    assert_eq!(snapshot(f.root()), before);
+    f.rejects_without_changes(&["links.yaml", "replace.yaml"], "source missing");
+}
+
+#[cfg(unix)]
+#[test]
 fn controls_in_paths_are_escaped_in_text_but_exact_in_json() {
     let f = Fixture::empty();
     f.write("source", "new");

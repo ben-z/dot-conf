@@ -16,7 +16,13 @@ impl LinkPlan {
         let mut destinations = Destinations::new();
         for item in &self.links {
             let destination = &item.preview.destination;
-            let id = entry_key(destination)?;
+            // A broken parent can make a destination impossible to identify.
+            // Keep the inspection error on that row. Any such row already
+            // prevents the entire plan from executing.
+            let id = match entry_key(destination) {
+                Err(_) if item.preview.ensure_applicable().is_err() => continue,
+                result => result?,
+            };
             if id.parent().is_none() {
                 bail!("cannot replace filesystem root {}", destination.printable());
             }
@@ -76,6 +82,9 @@ impl LinkPlan {
         protect(&std::env::current_dir()?, "working directory")?;
         for item in &self.links {
             let link = &item.preview;
+            if link.ensure_applicable().is_err() {
+                continue;
+            }
             protect(
                 &configs[item.config_index].backup_directory,
                 "backup directory",

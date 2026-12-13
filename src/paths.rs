@@ -176,23 +176,32 @@ pub(super) fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-// Keep missing components relative to the closest real parent. A missing
-// directory followed by ".." cannot be safely collapsed before creation.
 fn resolve_parent(path: &Path) -> Result<PathBuf> {
-    for parent in path.ancestors().skip(1) {
-        match parent.canonicalize() {
-            Ok(real) => return Ok(real.join(path.strip_prefix(parent)?)),
+    let parent = path.parent().context("path has no parent")?;
+    let (ancestor, real) = existing_ancestor(parent, Path::canonicalize)?;
+    Ok(real.join(path.strip_prefix(ancestor)?))
+}
+
+// Both identity and permission checks need the nearest existing ancestor.
+// A broken symlink or ".." through a missing directory is never creatable.
+pub(super) fn existing_ancestor<T>(
+    path: &Path,
+    inspect: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(&Path, T)> {
+    for candidate in path.ancestors() {
+        match inspect(candidate) {
+            Ok(value) => return Ok((candidate, value)),
             Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                if entry_metadata(parent)?.is_some() {
-                    bail!("dangling parent symlink {}", parent.printable());
+                if entry_metadata(candidate)?.is_some() {
+                    bail!("dangling parent symlink {}", candidate.printable());
                 }
-                if parent.file_name().is_none() {
-                    bail!("invalid parent {}", parent.printable());
+                if candidate.file_name().is_none() {
+                    bail!("cannot resolve missing parent {}", candidate.printable());
                 }
             }
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("failed resolving parent {}", parent.printable()))
+                    .with_context(|| format!("failed inspecting {}", candidate.printable()))
             }
         }
     }

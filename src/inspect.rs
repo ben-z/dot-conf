@@ -1,7 +1,7 @@
 //! Read-only checks for one link, shared by planning and the last check
 //! immediately before applying a change.
 use crate::display::Printable;
-use crate::paths::{entry_key, entry_metadata, identity_key, symlink_target};
+use crate::paths::{entry_key, entry_metadata, existing_ancestor, identity_key, symlink_target};
 use crate::LinkPreviewState;
 use anyhow::{bail, Context, Result};
 
@@ -76,27 +76,12 @@ pub(super) fn inspect_destination(
 }
 
 fn writable_parent(path: &Path) -> Result<fs::Metadata> {
-    for candidate in path.ancestors() {
-        match fs::metadata(candidate) {
-            Ok(metadata) => {
-                if !metadata.is_dir() {
-                    bail!("{} exists and is not a directory", candidate.printable());
-                }
-                directory_is_writable(candidate, &metadata)?;
-                return Ok(metadata);
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                if entry_metadata(candidate)?.is_some() {
-                    bail!("{} exists and is not a directory", candidate.printable());
-                }
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed inspecting {}", candidate.printable()))
-            }
-        }
+    let (parent, metadata) = existing_ancestor(path, Path::metadata)?;
+    if !metadata.is_dir() {
+        bail!("{} exists and is not a directory", parent.printable());
     }
-    bail!("no existing parent for {}", path.printable())
+    directory_is_writable(parent, &metadata)?;
+    Ok(metadata)
 }
 
 #[cfg(unix)]

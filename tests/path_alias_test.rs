@@ -1,95 +1,8 @@
-use serde::Serialize;
-use std::collections::BTreeMap;
+pub mod common;
+
+use common::Fixture;
+#[cfg(unix)]
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use tempfile::{tempdir, TempDir};
-
-struct Fixture(TempDir);
-
-impl Fixture {
-    fn new() -> Self {
-        Self(tempdir().unwrap())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.path().join(name)
-    }
-
-    fn write(&self, name: &str, contents: &str) {
-        let path = self.path(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-
-    fn config(&self, name: &str, backup: &str, links: &[(&str, &str)]) {
-        #[derive(Serialize)]
-        struct Config<'a> {
-            backup_directory: &'a str,
-            symlinks: BTreeMap<&'a str, &'a str>,
-        }
-        self.write(
-            name,
-            &serde_saphyr::to_string(&Config {
-                backup_directory: backup,
-                symlinks: links.iter().copied().collect(),
-            })
-            .unwrap(),
-        );
-    }
-
-    fn rejects_without_changes(&self, configs: &[&str], reason: &str) {
-        let before = snapshot(self.0.path());
-        for args in [&["--dry-run"][..], &[][..]] {
-            let output = Command::new(env!("CARGO_BIN_EXE_dot-conf"))
-                .current_dir(self.0.path())
-                .env("HOME", self.path("home"))
-                .env("USERPROFILE", self.path("home"))
-                .env_remove("RUST_LOG")
-                .args(args)
-                .args(configs)
-                .output()
-                .unwrap();
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(!output.status.success(), "unexpected success: {text}");
-            assert!(text.contains(reason), "expected {reason:?}: {text}");
-            assert_eq!(snapshot(self.0.path()), before, "command changed files");
-            assert!(!self.path("backups").exists());
-        }
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum Entry {
-    File(Vec<u8>),
-    Directory,
-    Symlink(PathBuf),
-}
-
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
-    fn visit(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) {
-        for entry in fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            let metadata = fs::symlink_metadata(&path).unwrap();
-            let state = if metadata.file_type().is_symlink() {
-                Entry::Symlink(fs::read_link(&path).unwrap())
-            } else if metadata.is_dir() {
-                visit(root, &path, entries);
-                Entry::Directory
-            } else {
-                Entry::File(fs::read(&path).unwrap())
-            };
-            entries.insert(path.strip_prefix(root).unwrap().to_path_buf(), state);
-        }
-    }
-    let mut entries = BTreeMap::new();
-    visit(root, root, &mut entries);
-    entries
-}
 
 #[cfg(any(target_os = "macos", windows))]
 const PATH_ALIASES: [(&str, &str); 5] = [
@@ -104,7 +17,7 @@ const PATH_ALIASES: [(&str, &str); 5] = [
 #[test]
 fn case_and_unicode_aliases_cannot_replace_their_source() {
     for (source, destination) in PATH_ALIASES {
-        let f = Fixture::new();
+        let f = Fixture::empty();
         f.write(source, "preserve source");
         f.config("config.yaml", "backups", &[(source, destination)]);
         f.rejects_without_changes(&["config.yaml"], "source and destination are the same path");
@@ -115,7 +28,7 @@ fn case_and_unicode_aliases_cannot_replace_their_source() {
 #[test]
 fn absent_case_and_unicode_destination_aliases_are_rejected_across_configs() {
     for (first, second) in PATH_ALIASES {
-        let f = Fixture::new();
+        let f = Fixture::empty();
         f.write("input1", "one");
         f.write("input2", "two");
         f.config("a.yaml", "backups", &[("input1", first)]);
@@ -127,7 +40,7 @@ fn absent_case_and_unicode_destination_aliases_are_rejected_across_configs() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_symlink_parent_cannot_retarget_another_source() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     f.write("old/config", "old source");
     f.write("a-new/config", "new source");
     std::os::unix::fs::symlink("old", f.path("alias")).unwrap();
@@ -142,7 +55,7 @@ fn replacing_a_symlink_parent_cannot_retarget_another_source() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_symlink_parent_cannot_retarget_the_backup_directory() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     f.write("old/keep", "preserve old directory");
     f.write("a-new/keep", "preserve new directory");
     f.write("source", "new file");
@@ -159,7 +72,7 @@ fn replacing_a_symlink_parent_cannot_retarget_the_backup_directory() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_link_in_a_source_symlink_chain_is_rejected() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     f.write("old-source", "preserve original source");
     f.write("a-new-source", "new source");
     std::os::unix::fs::symlink("middle", f.path("source-alias")).unwrap();
@@ -175,7 +88,7 @@ fn replacing_a_link_in_a_source_symlink_chain_is_rejected() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_link_in_a_backup_symlink_chain_is_rejected() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     f.write("old/keep", "preserve old directory");
     f.write("a-new/keep", "preserve new directory");
     f.write("source", "new file");
@@ -193,7 +106,7 @@ fn replacing_a_link_in_a_backup_symlink_chain_is_rejected() {
 #[cfg(unix)]
 #[test]
 fn parent_components_in_a_symlink_cycle_do_not_evade_cycle_detection() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     fs::create_dir(f.path("sub")).unwrap();
     std::os::unix::fs::symlink("sub/../source", f.path("source")).unwrap();
     f.config("config.yaml", "backups", &[("source", "target")]);
@@ -204,7 +117,7 @@ fn parent_components_in_a_symlink_cycle_do_not_evade_cycle_detection() {
 fn explicit_null_host_filters_are_rejected() {
     for field in ["host", "hosts"] {
         for null in ["null", "~", ""] {
-            let f = Fixture::new();
+            let f = Fixture::empty();
             f.write("source", "new file");
             f.write(
                 "config.yaml",
@@ -220,7 +133,7 @@ fn explicit_null_host_filters_are_rejected() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_target_cannot_break_a_link_reported_as_unchanged() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     f.write("old", "existing");
     f.write("new", "replacement");
     std::os::unix::fs::symlink("old", f.path("middle")).unwrap();
@@ -232,7 +145,7 @@ fn replacing_a_target_cannot_break_a_link_reported_as_unchanged() {
 
 #[test]
 fn directory_cycles_across_scopes_and_configs_are_rejected() {
-    let f = Fixture::new();
+    let f = Fixture::empty();
     for name in ["one", "two", "three"] {
         f.write(&format!("{name}/keep"), "original");
     }

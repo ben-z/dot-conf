@@ -1,683 +1,338 @@
-use std::ffi::OsStr;
-use std::fs;
-use std::path::Path;
+pub mod common;
 
+use common::{current_test_hostname, non_matching_hostname, snapshot, Fixture};
 use dot_conf::{DotConf, LinkPreviewState, Scope};
-use tempfile::tempdir;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
+fn config(f: &Fixture, sections: &str) -> DotConf {
+    DotConf::from_yaml_str(
+        &format!("backup_directory: backups\n{sections}\n"),
+        f.root(),
+        &f.path("home"),
+    )
+    .unwrap()
 }
 
-fn with_home<R>(path: &Path, test: impl FnOnce() -> R) -> R {
-    let vars: [(&str, Option<&OsStr>); 4] = [
-        ("HOME", Some(path.as_os_str())),
-        ("USERPROFILE", Some(path.as_os_str())),
-        ("HOMEDRIVE", None),
-        ("HOMEPATH", None),
-    ];
-    temp_env::with_vars(vars, test)
-}
-
-fn current_test_hostname() -> String {
-    hostname::get().unwrap().into_string().unwrap()
-}
-
-fn short_hostname(hostname: &str) -> &str {
-    hostname
-        .split_once('.')
-        .map_or(hostname, |(short, _)| short)
-}
-
-fn non_matching_hostname(hostname: &str) -> String {
-    let short = short_hostname(hostname);
-    let candidate = "dot-conf-unmatched-host";
-    if candidate.eq_ignore_ascii_case(hostname) || candidate.eq_ignore_ascii_case(short) {
-        "dot-conf-unmatched-host-2".to_string()
-    } else {
-        candidate.to_string()
-    }
+fn only_backup(f: &Fixture) -> PathBuf {
+    let backups = f.entries("backups");
+    assert_eq!(backups.len(), 1);
+    backups.into_iter().next().unwrap()
 }
 
 #[cfg(unix)]
-fn create_file_symlink(source: &Path, destination: &Path) {
-    std::os::unix::fs::symlink(source, destination).unwrap();
-}
-
+use std::os::unix::fs::symlink as file_link;
 #[cfg(windows)]
-fn create_file_symlink(source: &Path, destination: &Path) {
-    std::os::windows::fs::symlink_file(source, destination).unwrap();
-}
+use std::os::windows::fs::symlink_file as file_link;
 
 #[test]
 fn loads_and_applies_basic_config() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "set nu");
-        write_file(&cfg_dir.join(".bashrc"), "alias ll='ls -al'");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .vimrc: ~/.vimrc
-  .bashrc: ~/.bashrc
-"#,
-        )
+    let f = Fixture::empty();
+    let vim = f.write("repo/.vimrc", "set nu");
+    f.write("repo/.bashrc", "alias ll='ls -al'");
+    let yaml = f.write(
+        "repo/config.yaml",
+        &format!(
+            "backup_directory: backups\nsymlinks:\n  .vimrc: '{}'\n  .bashrc: '{}'\n",
+            f.path("home/.vimrc").display(),
+            f.path("home/.bashrc").display()
+        ),
+    );
+    DotConf::from_yaml_file(yaml)
+        .unwrap()
+        .apply(Scope::User)
         .unwrap();
-
-        let conf = DotConf::from_yaml_file(&yaml).unwrap();
-        conf.apply(Scope::User).unwrap();
-
-        assert!(home.join(".vimrc").is_symlink());
-        assert_eq!(
-            home.join(".vimrc").canonicalize().unwrap(),
-            cfg_dir.join(".vimrc").canonicalize().unwrap()
-        );
-        assert!(home.join(".bashrc").is_symlink());
-        assert!(!home.join(".config/backup").exists());
-    });
+    assert!(f.path("home/.vimrc").is_symlink());
+    assert_eq!(
+        f.path("home/.vimrc").canonicalize().unwrap(),
+        vim.canonicalize().unwrap()
+    );
+    assert!(f.path("home/.bashrc").is_symlink());
+    assert!(!f.path("repo/backups").exists());
 }
 
 #[test]
 fn supports_multiple_destinations() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".tmux.conf"), "set -g mouse on");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .tmux.conf:
-    - ~/.tmux.conf
-    - ~/.config/tmux/tmux.conf
-"#,
-        )
-        .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        assert!(home.join(".tmux.conf").is_symlink());
-        assert!(home.join(".config/tmux/tmux.conf").is_symlink());
-    });
+    let f = Fixture::empty();
+    f.write(".tmux.conf", "set -g mouse on");
+    let conf = config(
+        &f,
+        "symlinks:\n  .tmux.conf:\n    - .tmux.conf\n    - .config/tmux/tmux.conf",
+    );
+    conf.apply(Scope::User).unwrap();
+    assert!(f.path("home/.tmux.conf").is_symlink());
+    assert!(f.path("home/.config/tmux/tmux.conf").is_symlink());
 }
 
 #[test]
 fn creates_backup_for_existing_files() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "new");
-        write_file(&home.join(".vimrc"), "old");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .vimrc: ~/.vimrc
-"#,
-        )
+    let f = Fixture::empty();
+    f.write(".vimrc", "new");
+    f.write("home/.vimrc", "old");
+    config(&f, "symlinks:\n  .vimrc: .vimrc")
+        .apply(Scope::User)
         .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        let backups: Vec<_> = fs::read_dir(home.join(".config/backup"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "old");
-
-        let backup_name = backups[0].file_name().unwrap().to_string_lossy();
-        assert!(backup_name.starts_with(".vimrc."));
-        assert!(backup_name.ends_with(".bak"));
-        assert!(backup_name.contains('T'));
-        assert!(backup_name.contains("Z."));
-        assert!(!backup_name.contains(':'));
-    });
+    let backup = only_backup(&f);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "old");
+    let name = backup.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with(".vimrc.") && name.ends_with(".bak"));
+    assert!(name.contains('T') && name.contains("Z.") && !name.contains(':'));
 }
 
 #[test]
 fn reapplying_existing_link_is_noop() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "new");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .vimrc: ~/.vimrc
-"#,
-        )
-        .unwrap();
-
-        let conf = DotConf::from_yaml_file(&yaml).unwrap();
-        conf.apply(Scope::User).unwrap();
-
-        let previews = conf.preview(Scope::User).unwrap();
-        assert_eq!(previews.len(), 1);
-        assert!(matches!(previews[0].state, LinkPreviewState::Unchanged));
-
-        conf.apply(Scope::User).unwrap();
-
-        assert!(home.join(".vimrc").is_symlink());
-        assert_eq!(
-            home.join(".vimrc").canonicalize().unwrap(),
-            cfg_dir.join(".vimrc").canonicalize().unwrap()
-        );
-        assert!(!home.join(".config/backup").exists());
-    });
+    let f = Fixture::empty();
+    let source = f.write(".vimrc", "new");
+    let conf = config(&f, "symlinks:\n  .vimrc: .vimrc");
+    conf.apply(Scope::User).unwrap();
+    let before = snapshot(f.root());
+    let previews = conf.preview(Scope::User).unwrap();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].state, LinkPreviewState::Unchanged);
+    conf.apply(Scope::User).unwrap();
+    assert_eq!(snapshot(f.root()), before);
+    assert!(f.path("home/.vimrc").is_symlink());
+    assert_eq!(
+        f.path("home/.vimrc").canonicalize().unwrap(),
+        source.canonicalize().unwrap()
+    );
+    assert!(!f.path("backups").exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn creates_backup_for_existing_directories() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join("nvim/init.lua"), "new");
-        write_file(&home.join(".config/nvim/init.lua"), "old");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  nvim: ~/.config/nvim
-"#,
-        )
+    let f = Fixture::empty();
+    f.write("nvim/init.lua", "new");
+    f.write("home/.config/nvim/init.lua", "old");
+    config(&f, "symlinks:\n  nvim: .config/nvim")
+        .apply(Scope::User)
         .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        let backups: Vec<_> = fs::read_dir(home.join(".config/backup"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert!(backups[0].is_dir());
-        assert_eq!(
-            fs::read_to_string(backups[0].join("init.lua")).unwrap(),
-            "old"
-        );
-        assert!(home.join(".config/nvim").is_symlink());
-        assert_eq!(
-            home.join(".config/nvim").canonicalize().unwrap(),
-            cfg_dir.join("nvim").canonicalize().unwrap()
-        );
-    });
+    let backup = only_backup(&f);
+    assert!(backup.is_dir());
+    assert_eq!(fs::read_to_string(backup.join("init.lua")).unwrap(), "old");
+    assert!(f.path("home/.config/nvim").is_symlink());
+    assert_eq!(
+        f.path("home/.config/nvim").canonicalize().unwrap(),
+        f.path("nvim").canonicalize().unwrap()
+    );
 }
 
 #[test]
 fn rejects_source_destination_self_mapping() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        let source = cfg_dir.join(".vimrc");
-        write_file(&source, "set nu");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            format!(
-                "backup_directory: ~/.config/backup\nsymlinks:\n  {}: {}\n",
-                source.display(),
-                source.display()
-            ),
-        )
-        .unwrap();
-
-        let err = DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap_err();
-
-        assert!(format!("{err:#}").contains("source and destination are the same path"));
-        assert_eq!(fs::read_to_string(&source).unwrap(), "set nu");
-        assert!(!source.is_symlink());
-        assert!(!home.join(".config/backup").exists());
-    });
+    let f = Fixture::empty();
+    f.write("home/.vimrc", "set nu");
+    let before = snapshot(f.root());
+    let err = config(&f, "symlinks:\n  home/.vimrc: .vimrc")
+        .apply(Scope::User)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("source and destination are the same path"));
+    assert_eq!(snapshot(f.root()), before);
 }
 
 #[test]
 fn applies_matching_host_links_only() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        let hostname = current_test_hostname();
-        let matching_host = short_hostname(&hostname);
-        let non_matching_host = non_matching_hostname(&hostname);
-        write_file(&cfg_dir.join("always"), "always");
-        write_file(&cfg_dir.join("work"), "work");
-        write_file(&cfg_dir.join("personal"), "personal");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            format!(
-                r#"backup_directory: ~/.config/backup
-symlinks:
-  always: ~/always
+    let f = Fixture::empty();
+    for name in ["always", "work", "personal"] {
+        f.write(name, name);
+    }
+    let hostname = current_test_hostname();
+    let matching = hostname.split('.').next().unwrap();
+    let other = non_matching_hostname();
+    let conf = config(
+        &f,
+        &format!(
+            "symlinks:
+  always: always
   work:
-    destinations: ~/work
-    host: {matching_host}
+    destinations: work
+    host: '{matching}'
   personal:
-    destinations:
-      - ~/personal
-    hosts:
-      - {non_matching_host}
-"#
-            ),
-        )
-        .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        assert!(home.join("always").is_symlink());
-        assert!(home.join("work").is_symlink());
-        assert!(!home.join("personal").exists());
-    });
+    destinations: [personal]
+    hosts: [{other}]"
+        ),
+    );
+    conf.apply(Scope::User).unwrap();
+    assert!(f.path("home/always").is_symlink());
+    assert!(f.path("home/work").is_symlink());
+    assert!(!f.path("home/personal").exists());
 }
 
 #[test]
 fn backs_up_relative_symlink_targets_as_resolved_links() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    let links_dir = home.join("links");
-    let targets_dir = home.join("targets");
-    fs::create_dir_all(&links_dir).unwrap();
-    fs::create_dir_all(&targets_dir).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "new");
-        write_file(&targets_dir.join(".vimrc"), "old");
-        create_file_symlink(Path::new("../targets/.vimrc"), &links_dir.join(".vimrc"));
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            format!(
-                "backup_directory: ~/.config/backup\nsymlinks:\n  .vimrc: {}\n",
-                links_dir.join(".vimrc").display()
-            ),
-        )
+    let f = Fixture::empty();
+    f.write(".vimrc", "new");
+    let target = f.write("home/targets/.vimrc", "old");
+    fs::create_dir(f.path("home/links")).unwrap();
+    file_link("../targets/.vimrc", f.path("home/links/.vimrc")).unwrap();
+    config(&f, "symlinks:\n  .vimrc: links/.vimrc")
+        .apply(Scope::User)
         .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        let backups: Vec<_> = fs::read_dir(home.join(".config/backup"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert!(backups[0].is_symlink());
-        assert_eq!(
-            backups[0].canonicalize().unwrap(),
-            targets_dir.join(".vimrc").canonicalize().unwrap()
-        );
-    });
+    let backup = only_backup(&f);
+    assert!(backup.is_symlink());
+    assert_eq!(
+        backup.canonicalize().unwrap(),
+        target.canonicalize().unwrap()
+    );
 }
 
 #[test]
 fn creates_distinct_backups_for_matching_destination_names() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join("first"), "new-a");
-        write_file(&cfg_dir.join("second"), "new-b");
-        write_file(&home.join("one/config"), "old-a");
-        write_file(&home.join("two/config"), "old-b");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            format!(
-                "backup_directory: ~/.config/backup\nsymlinks:\n  first: {}\n  second: {}\n",
-                home.join("one/config").display(),
-                home.join("two/config").display()
-            ),
-        )
+    let f = Fixture::empty();
+    f.write("first", "new-a");
+    f.write("second", "new-b");
+    f.write("home/one/config", "old-a");
+    f.write("home/two/config", "old-b");
+    config(&f, "symlinks:\n  first: one/config\n  second: two/config")
+        .apply(Scope::User)
         .unwrap();
+    let mut saved: Vec<_> = f
+        .entries("backups")
+        .into_iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    saved.sort();
+    assert_eq!(saved, ["old-a", "old-b"]);
+}
 
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        let mut backup_contents: Vec<_> = fs::read_dir(home.join(".config/backup"))
-            .unwrap()
-            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
-            .collect();
-        backup_contents.sort();
-        assert_eq!(backup_contents, vec!["old-a", "old-b"]);
-    });
+fn parse_error(yaml: &str) -> String {
+    let err = DotConf::from_yaml_str(yaml, Path::new("."), Path::new(".")).unwrap_err();
+    format!("{err:#}")
 }
 
 #[test]
 fn rejects_duplicate_source_keys() {
-    let tmp = tempdir().unwrap();
-    with_home(tmp.path(), || {
-        let yaml = r#"backup_directory: ~/.config/backup
-symlinks:
-  .vimrc: ~/.vimrc
-  .vimrc: ~/.vimrc2
-"#;
-
-        let err = DotConf::from_yaml_str(yaml, Path::new("."), Path::new(".")).unwrap_err();
-
-        assert!(format!("{err:#}").contains("duplicate mapping key"));
-    });
+    let err = parse_error("backup_directory: backup\nsymlinks:\n  .vimrc: one\n  .vimrc: two\n");
+    assert!(err.contains("duplicate mapping key"), "{err}");
 }
 
 #[test]
 fn rejects_duplicate_destinations() {
-    let tmp = tempdir().unwrap();
-    with_home(tmp.path(), || {
-        let yaml = r#"backup_directory: ~/.config/backup
-symlinks:
-  vimrc: ~/.profile
-  profile: ~/.profile
-"#;
-
-        let err = DotConf::from_yaml_str(yaml, Path::new("."), Path::new(".")).unwrap_err();
-
-        assert!(format!("{err:#}").contains("configured more than once"));
-    });
+    let err = parse_error(
+        "backup_directory: backup\nsymlinks:\n  vimrc: .profile\n  profile: .profile\n",
+    );
+    assert!(err.contains("configured more than once"), "{err}");
 }
 
 #[test]
 fn rejects_unknown_config_keys() {
-    let tmp = tempdir().unwrap();
-    with_home(tmp.path(), || {
-        let yaml = r#"backup_directory: ~/.config/backup
-backup_dir: ~/.config/misspelled
-"#;
-
-        let err = DotConf::from_yaml_str(yaml, Path::new("."), Path::new(".")).unwrap_err();
-        assert!(format!("{err:#}").contains("unknown field"));
-    });
+    let err = parse_error("backup_directory: backup\nbackup_dir: misspelled\n");
+    assert!(err.contains("unknown field"), "{err}");
 }
 
 #[test]
 fn rejects_user_home_tilde_forms() {
-    let tmp = tempdir().unwrap();
-    with_home(tmp.path(), || {
-        let yaml = "backup_directory: ~other/backup\n";
-
-        let err = DotConf::from_yaml_str(yaml, Path::new("."), Path::new(".")).unwrap_err();
-
-        assert!(format!("{err:#}").contains("unsupported home path"));
-    });
+    assert!(parse_error("backup_directory: ~other/backup\n").contains("unsupported home path"));
 }
 
 #[test]
 fn resolves_relative_backup_directory_against_config_dir() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "new");
-        write_file(&home.join(".vimrc"), "old");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: backups
-symlinks:
-  .vimrc: ~/.vimrc
-"#,
-        )
+    let f = Fixture::empty();
+    f.write("cfg/.vimrc", "new");
+    let target = f.write("home/.vimrc", "old");
+    let yaml = f.write(
+        "cfg/config.yaml",
+        &format!(
+            "backup_directory: backups\nsymlinks:\n  .vimrc: '{}'\n",
+            target.display()
+        ),
+    );
+    DotConf::from_yaml_file(yaml)
+        .unwrap()
+        .apply(Scope::User)
         .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        let backups: Vec<_> = fs::read_dir(cfg_dir.join("backups"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "old");
-        assert!(!root.join("backups").exists());
-    });
+    let mut saved = fs::read_dir(f.path("cfg/backups")).unwrap();
+    assert_eq!(
+        fs::read_to_string(saved.next().unwrap().unwrap().path()).unwrap(),
+        "old"
+    );
+    assert!(saved.next().is_none());
+    assert!(!f.path("backups").exists());
 }
 
 #[test]
 fn resolves_sources_against_canonical_config_path() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let real_cfg_dir = root.join("real-cfg");
-    let linked_cfg_dir = root.join("linked-cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&real_cfg_dir).unwrap();
-    fs::create_dir_all(&linked_cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&real_cfg_dir.join(".vimrc"), "real");
-        write_file(&linked_cfg_dir.join(".vimrc"), "linked");
-        let real_yaml = real_cfg_dir.join("config.yaml");
-        fs::write(
-            &real_yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .vimrc: ~/.vimrc
-"#,
-        )
+    let f = Fixture::empty();
+    let real = f.write("real/.vimrc", "real");
+    f.write("alias/.vimrc", "other");
+    let dest = f.path("home/.vimrc");
+    let yaml = f.write(
+        "real/config.yaml",
+        &format!(
+            "backup_directory: backups\nsymlinks:\n  .vimrc: '{}'\n",
+            dest.display()
+        ),
+    );
+    let linked = f.path("alias/config.yaml");
+    file_link(yaml, &linked).unwrap();
+    DotConf::from_yaml_file(linked)
+        .unwrap()
+        .apply(Scope::User)
         .unwrap();
-        let linked_yaml = linked_cfg_dir.join("config.yaml");
-        create_file_symlink(&real_yaml, &linked_yaml);
-
-        DotConf::from_yaml_file(&linked_yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        assert_eq!(
-            home.join(".vimrc").canonicalize().unwrap(),
-            real_cfg_dir.join(".vimrc").canonicalize().unwrap()
-        );
-    });
+    assert_eq!(dest.canonicalize().unwrap(), real.canonicalize().unwrap());
 }
 
 #[test]
 fn backs_up_dangling_symlink_destinations() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "new");
-        let missing_target = home.join("missing-vimrc");
-        create_file_symlink(&missing_target, &home.join(".vimrc"));
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .vimrc: ~/.vimrc
-"#,
-        )
+    let f = Fixture::empty();
+    f.write(".vimrc", "new");
+    fs::create_dir(f.path("home")).unwrap();
+    let missing = f.path("home/missing-vimrc");
+    file_link(&missing, f.path("home/.vimrc")).unwrap();
+    config(&f, "symlinks:\n  .vimrc: .vimrc")
+        .apply(Scope::User)
         .unwrap();
-
-        DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap();
-
-        let backups: Vec<_> = fs::read_dir(home.join(".config/backup"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert!(backups[0].is_symlink());
-        assert_eq!(fs::read_link(&backups[0]).unwrap(), missing_target);
-    });
+    let backup = only_backup(&f);
+    assert!(backup.is_symlink());
+    assert_eq!(fs::read_link(backup).unwrap(), missing);
 }
 
 #[test]
 fn all_scope_does_not_apply_user_links_after_system_link_failure() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    let blocked_parent = root.join("blocked");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    fs::write(&blocked_parent, "not a directory").unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".vimrc"), "user");
-        write_file(&cfg_dir.join(".sysrc"), "sys");
-
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            format!(
-                "backup_directory: ~/.config/backup\nsymlinks:\n  .vimrc: ~/.vimrc\nsys_symlinks:\n  .sysrc: {}\n",
-                blocked_parent.join("sysrc").display()
-            ),
-        )
-        .unwrap();
-
-        let err = DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::All)
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("sysrc"));
-        assert!(!home.join(".vimrc").exists());
-    });
+    let f = Fixture::empty();
+    f.write(".vimrc", "user");
+    f.write(".sysrc", "sys");
+    f.write("home/blocked", "not a directory");
+    let before = snapshot(f.root());
+    let conf = config(
+        &f,
+        "symlinks:\n  .vimrc: .vimrc\nsys_symlinks:\n  .sysrc: blocked/sysrc",
+    );
+    let err = conf.apply(Scope::All).unwrap_err();
+    assert!(format!("{err:#}").contains("sysrc"));
+    assert_eq!(snapshot(f.root()), before);
 }
 
 #[test]
 fn rejects_nonexistent_sources() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    with_home(&home, || {
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            r#"backup_directory: ~/.config/backup
-symlinks:
-  .missing: ~/.missing
-"#,
-        )
-        .unwrap();
-
-        let err = DotConf::from_yaml_file(&yaml)
-            .unwrap()
-            .apply(Scope::User)
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("source missing:"));
-        assert!(!home.join(".missing").exists());
-    });
+    let f = Fixture::empty();
+    let err = config(&f, "symlinks:\n  .missing: .missing")
+        .apply(Scope::User)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("source missing:"));
+    assert!(!f.path("home/.missing").exists());
 }
 
 #[test]
 fn applies_system_scope_only() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    let home = root.join("home");
-    let etc = root.join("etc");
-    let cfg_dir = root.join("cfg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&cfg_dir).unwrap();
-    fs::create_dir_all(&etc).unwrap();
-    with_home(&home, || {
-        write_file(&cfg_dir.join(".sysrc"), "sys");
-        let yaml = cfg_dir.join("config.yaml");
-        fs::write(
-            &yaml,
-            format!(
-                "backup_directory: ~/.config/backup\nsys_symlinks:\n  .sysrc: {}\n",
-                etc.join("sysrc").display()
-            ),
-        )
-        .unwrap();
-
-        let conf = DotConf::from_yaml_file(&yaml).unwrap();
-        conf.apply(Scope::Sys).unwrap();
-        assert!(etc.join("sysrc").is_symlink());
-        assert!(!home.join(".config/backup").exists());
-    });
+    let f = Fixture::empty();
+    f.write(".sysrc", "sys");
+    config(
+        &f,
+        "sys_symlinks:\n  .sysrc: etc/sysrc\nsymlinks:\n  missing: ignored",
+    )
+    .apply(Scope::Sys)
+    .unwrap();
+    assert!(f.path("home/etc/sysrc").is_symlink());
+    assert!(!f.path("home/ignored").exists());
+    assert!(!f.path("backups").exists());
 }
 
 #[test]
 fn relative_library_bases_produce_absolute_targets_in_nested_directories() {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let base = Path::new(tmp.path().file_name().unwrap());
-    write_file(&base.join("repo/source"), "new");
+    fs::create_dir(base.join("repo")).unwrap();
+    fs::write(base.join("repo/source"), "new").unwrap();
     let cfg = DotConf::from_yaml_str(
         "backup_directory: saved\nsymlinks:\n  source: nested/target\n",
         &base.join("repo"),
@@ -697,19 +352,18 @@ fn relative_library_bases_produce_absolute_targets_in_nested_directories() {
 
 #[test]
 fn quoted_scalar_names_remain_valid_paths() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    write_file(&root.join("true"), "new");
-    write_file(&root.join("42"), "old");
+    let f = Fixture::empty();
+    f.write("true", "new");
+    f.write("42", "old");
     let cfg = DotConf::from_yaml_str(
         "backup_directory: 'false'\nsymlinks:\n  'true': '42'\n",
-        root,
-        root,
+        f.root(),
+        f.root(),
     )
     .unwrap();
     cfg.apply(Scope::All).unwrap();
-    assert_eq!(fs::read_to_string(root.join("42")).unwrap(), "new");
-    let backup = fs::read_dir(root.join("false"))
+    assert_eq!(fs::read_to_string(f.path("42")).unwrap(), "new");
+    let backup = fs::read_dir(f.path("false"))
         .unwrap()
         .next()
         .unwrap()

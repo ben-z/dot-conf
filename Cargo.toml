@@ -34,7 +34,3 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 caseless = "0.2"
 unicode-normalization = "0.1"
-
-[dev-dependencies]
-serde-saphyr = { version = "2", default-features = false, features = ["serialize"] }
-temp-env = "0.3.6"

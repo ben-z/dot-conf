@@ -83,8 +83,7 @@ jobs:
         run: |
           dir="$(mktemp -d ./verify.XXXXXXXX)"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            VERIFY_DIR="$dir" pwsh -NoProfile -Command \
-              'Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:VERIFY_DIR'
+            pwsh -NoProfile -Command "Expand-Archive -LiteralPath '$ARCHIVE' -DestinationPath '$dir'"
             sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
           else
             tar -xzf "$ARCHIVE" -C "$dir"

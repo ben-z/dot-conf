@@ -1,17 +1,21 @@
 #![deny(missing_docs)]
 //! Apply dotfile symlink configurations described by YAML.
 
-use std::collections::hash_map::DefaultHasher;
+use crate::display::Printable;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::hash::{Hash, Hasher};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+mod backup;
+mod display;
+mod plan;
+pub use plan::{LinkPlan, PlannedLink, SkippedSource};
 
 /// Which configured links to apply.
 ///
@@ -29,7 +33,8 @@ pub enum Scope {
 }
 
 /// Which section a link came from.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LinkScope {
     /// A link from the `symlinks` section.
     User,
@@ -38,7 +43,7 @@ pub enum LinkScope {
 }
 
 /// A non-mutating preview of a configured link.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LinkPreview {
     /// Whether the link came from `symlinks` or `sys_symlinks`.
     pub scope: LinkScope,
@@ -47,11 +52,13 @@ pub struct LinkPreview {
     /// The resolved destination path.
     pub destination: PathBuf,
     /// What applying this link would do.
+    #[serde(flatten)]
     pub state: LinkPreviewState,
 }
 
 /// The result of inspecting one configured link without applying it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum LinkPreviewState {
     /// The source path is missing, so the link cannot be applied.
     MissingSource,
@@ -86,24 +93,43 @@ pub enum LinkPreviewState {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
-    backup_directory: PathBuf,
+    backup_directory: RawPath,
+    // Keep raw spellings distinct until normalize_links can diagnose aliases.
+    // PathBuf equality would silently merge "dir/file" and "dir/./file".
     #[serde(default)]
-    symlinks: BTreeMap<PathBuf, RawLink>,
+    symlinks: BTreeMap<RawPath, RawLink>,
     #[serde(default)]
-    sys_symlinks: BTreeMap<PathBuf, RawLink>,
+    sys_symlinks: BTreeMap<RawPath, RawLink>,
+}
+
+// Deserializing directly to String or PathBuf can coerce unquoted booleans
+// and numbers. Require string scalars for source keys and backup paths alike.
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RawPath(String);
+
+impl<'de> Deserialize<'de> for RawPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PathVisitor;
+        impl Visitor<'_> for PathVisitor {
+            type Value = RawPath;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a path string (quote names such as 'false' or '42')")
+            }
+
+            fn visit_str<E: de::Error>(self, path: &str) -> Result<RawPath, E> {
+                Ok(RawPath(path.to_owned()))
+            }
+        }
+        deserializer.deserialize_any(PathVisitor)
+    }
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a string or a list of strings")]
 enum OneOrMany<T> {
     One(T),
     Many(Vec<T>),
-}
-
-impl<T> Default for OneOrMany<T> {
-    fn default() -> Self {
-        Self::Many(Vec::new())
-    }
 }
 
 impl<T> OneOrMany<T> {
@@ -115,8 +141,7 @@ impl<T> OneOrMany<T> {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 enum RawLink {
     Destinations(OneOrMany<PathBuf>),
     Options(RawLinkOptions),
@@ -127,15 +152,53 @@ enum RawLink {
 struct RawLinkOptions {
     #[serde(alias = "destination")]
     destinations: OneOrMany<PathBuf>,
-    #[serde(default, alias = "host")]
-    hosts: OneOrMany<String>,
+    #[serde(default, alias = "host", deserialize_with = "host_filter")]
+    hosts: Vec<String>,
+}
+
+fn host_filter<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let hosts = OneOrMany::<String>::deserialize(deserializer)?.into_vec();
+    if hosts.is_empty() {
+        return Err(de::Error::custom(
+            "empty host list. Omit hosts to apply on every machine",
+        ));
+    }
+    Ok(hosts)
+}
+
+// Dispatch by YAML shape. An untagged enum here discards useful field errors
+// such as a misspelled "destinations" or a duplicate "host".
+impl<'de> Deserialize<'de> for RawLink {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LinkVisitor;
+        impl<'de> Visitor<'de> for LinkVisitor {
+            type Value = RawLink;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a destination path, a list of paths, or a mapping with destinations and optional hosts")
+            }
+
+            fn visit_str<E: de::Error>(self, path: &str) -> Result<RawLink, E> {
+                Ok(RawLink::Destinations(OneOrMany::One(path.into())))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RawLink, A::Error> {
+                OneOrMany::deserialize(SeqAccessDeserializer::new(seq)).map(RawLink::Destinations)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RawLink, A::Error> {
+                RawLinkOptions::deserialize(MapAccessDeserializer::new(map)).map(RawLink::Options)
+            }
+        }
+        deserializer.deserialize_any(LinkVisitor)
+    }
 }
 
 impl RawLink {
     fn into_parts(self) -> (OneOrMany<PathBuf>, Vec<String>) {
         match self {
             Self::Destinations(destinations) => (destinations, Vec::new()),
-            Self::Options(options) => (options.destinations, options.hosts.into_vec()),
+            Self::Options(options) => (options.destinations, options.hosts),
         }
     }
 }
@@ -143,6 +206,7 @@ impl RawLink {
 /// Parsed dot-conf configuration ready to apply.
 #[derive(Debug)]
 pub struct DotConf {
+    config_file: Option<PathBuf>,
     backup_directory: PathBuf,
     symlinks: BTreeMap<PathBuf, LinkConfig>,
     sys_symlinks: BTreeMap<PathBuf, LinkConfig>,
@@ -155,148 +219,93 @@ struct LinkConfig {
 }
 
 impl DotConf {
+    /// Create a starter YAML file with no active links. Resolve the filename
+    /// like [`Self::from_yaml_file`] and never overwrite an existing entry.
+    pub fn write_starter(path: impl AsRef<Path>) -> Result<()> {
+        let file = resolve_from_cwd(path.as_ref())?;
+        let parent = file
+            .parent()
+            .context("config file has no parent directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("cannot create a config file in {}", parent.printable()))?;
+        staged
+            .write_all(include_bytes!("starter.yaml"))
+            .with_context(|| format!("failed writing {}", file.printable()))?;
+        staged
+            .persist_noclobber(&file)
+            .map_err(|error| error.error)
+            .with_context(|| {
+                format!(
+                    "cannot create {}. Choose a new file or edit the existing config",
+                    file.printable()
+                )
+            })?;
+        Ok(())
+    }
+
     /// Load a configuration from a YAML file.
     ///
     /// Relative source paths and `backup_directory` are resolved against the
     /// canonical directory containing the YAML file. Relative destinations are
     /// resolved against the process current working directory.
     pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self> {
-        let config_path = resolve_from_cwd(path.as_ref())?;
-        let config_path = config_path
+        let supplied_path = resolve_from_cwd(path.as_ref())?;
+        let config_path = supplied_path
             .canonicalize()
-            .with_context(|| format!("failed resolving {}", config_path.display()))?;
+            .with_context(|| format!("cannot open config file {}", supplied_path.printable()))?;
+        if !fs::metadata(&config_path)?.is_file() {
+            bail!(
+                "expected a regular config file at {}",
+                supplied_path.printable()
+            );
+        }
         let yaml = fs::read_to_string(&config_path)
-            .with_context(|| format!("failed reading {}", config_path.display()))?;
+            .with_context(|| format!("failed reading {}", config_path.printable()))?;
         let cwd = std::env::current_dir().context("failed reading current directory")?;
 
         let source_base = config_path
             .parent()
             .context("config file has no parent directory")?;
-        Self::from_yaml_str(&yaml, source_base, &cwd)
-            .with_context(|| format!("in {}", config_path.display()))
+        let mut config = Self::from_yaml_str(&yaml, source_base, &cwd)
+            .with_context(|| format!("in {}", config_path.printable()))?;
+        config.config_file = Some(supplied_path);
+        Ok(config)
     }
 
     /// Parse a configuration from YAML with explicit path bases.
     ///
     /// `source_base` is used for relative source paths and
     /// `backup_directory`. `destination_base` is used for relative
-    /// destinations. Supplying both bases keeps parsing independent of process
-    /// current directory.
+    /// destinations. Relative bases are made absolute at parse time. Pass
+    /// absolute bases to avoid depending on the process working directory.
     pub fn from_yaml_str(yaml: &str, source_base: &Path, destination_base: &Path) -> Result<Self> {
-        let raw: RawConfig = serde_saphyr::from_str(yaml).context("failed parsing YAML")?;
-        let backup_directory = resolve_against(source_base, &raw.backup_directory)
-            .with_context(|| format!("failed resolving {}", raw.backup_directory.display()))?;
+        let options = serde_saphyr::options! { reject_unsupported_tags: true };
+        let raw: RawConfig = serde_saphyr::from_str_with_options(yaml, options)
+            .map_err(|err| anyhow!("failed parsing YAML\n{err}"))?;
+        let backup_path = Path::new(&raw.backup_directory.0);
+        let backup_directory = resolve_against(source_base, backup_path).with_context(|| {
+            format!(
+                "failed resolving backup_directory {}",
+                backup_path.printable()
+            )
+        })?;
         let symlinks = normalize_links(source_base, destination_base, raw.symlinks)?;
         let sys_symlinks = normalize_links(source_base, destination_base, raw.sys_symlinks)?;
         validate_unique_destinations(&symlinks, &sys_symlinks)?;
 
         Ok(Self {
+            config_file: None,
             backup_directory,
             symlinks,
             sys_symlinks,
         })
     }
 
-    fn sections(
-        &self,
-        scope: Scope,
-    ) -> impl Iterator<Item = (LinkScope, &BTreeMap<PathBuf, LinkConfig>)> {
-        [
-            (LinkScope::System, &self.sys_symlinks),
-            (LinkScope::User, &self.symlinks),
-        ]
-        .into_iter()
-        .filter(move |(section, _)| {
-            matches!(
-                (scope, section),
-                (Scope::All, _) | (Scope::Sys, LinkScope::System) | (Scope::User, LinkScope::User)
-            )
-        })
-    }
-
-    fn active_links(&self, scope: Scope) -> Result<Vec<(LinkScope, &Path, &Path)>> {
-        let mut current_host = None;
-        let mut links = Vec::new();
-        for (section, sources) in self.sections(scope) {
-            for (source, link) in sources {
-                if link_applies_to_current_host(link, &mut current_host)? {
-                    for destination in &link.destinations {
-                        links.push((section, source.as_path(), destination.as_path()));
-                    }
-                }
-            }
-        }
-        Ok(links)
-    }
-
-    /// Validate destinations and protected source/backup paths across configurations.
+    /// Validate structural conflicts between selected links in all configurations.
     ///
-    /// Selected, host-matching links may not overlap or refer to the same destination
-    /// through different path spellings. Replacing a destination must not move a
-    /// configured source or backup directory out of the way.
+    /// Use [`Self::plan`] to inspect individual filesystem blockers as well.
     pub fn validate_configs(configs: &[&Self], scope: Scope) -> Result<()> {
-        let mut destinations = BTreeMap::new();
-        let mut protected = Vec::new();
-        for config in configs {
-            let links = config.active_links(scope)?;
-            if links.is_empty() {
-                continue;
-            }
-            protected.push((
-                "backup directory",
-                config.backup_directory.as_path(),
-                protected_paths(&config.backup_directory)?,
-            ));
-            for (_, source, destination) in links {
-                let destination_id = identity_key(path_identity(destination)?);
-                if destination_id.parent().is_none() {
-                    bail!("cannot replace filesystem root {}", destination.display());
-                }
-                if let Some(previous) = destinations.insert(destination_id, destination) {
-                    bail!(
-                        "destination {} is configured more than once (also {})",
-                        destination.display(),
-                        previous.display()
-                    );
-                }
-                protected.push(("source", source, protected_paths(source)?));
-                let parent = destination.parent().context("destination has no parent")?;
-                protected.push(("destination parent", parent, protected_paths(parent)?));
-            }
-        }
-        for (destination, original) in &destinations {
-            for parent in destination.ancestors().skip(1) {
-                if destinations.contains_key(parent) {
-                    bail!(
-                        "overlapping destinations: {} and {}",
-                        parent.display(),
-                        original.display()
-                    );
-                }
-            }
-        }
-        for (destination, original) in &destinations {
-            for (kind, path, dependencies) in &protected {
-                if dependencies
-                    .iter()
-                    .any(|dependency| dependency.starts_with(destination))
-                {
-                    if *kind == "source" && identity_key(path_identity(path)?) == *destination {
-                        bail!(
-                            "source and destination are the same path: {}",
-                            original.display()
-                        );
-                    }
-                    bail!(
-                        "destination {} would move or retarget {} {}",
-                        original.display(),
-                        kind,
-                        path.display()
-                    );
-                }
-            }
-        }
-        Ok(())
+        Self::plan(configs, scope).map(|_| ())
     }
 
     /// Inspect selected links without changing files.
@@ -304,62 +313,62 @@ impl DotConf {
     /// Structural conflicts fail the whole plan. Filesystem blockers are returned
     /// per link so a dry run can report all of them.
     pub fn preview(&self, scope: Scope) -> Result<Vec<LinkPreview>> {
-        Self::validate_configs(&[self], scope)?;
-        self.active_links(scope)?
+        Ok(Self::plan(&[self], scope)?
+            .links
             .into_iter()
-            .map(|(scope, source, destination)| {
-                let state = match inspect_destination(&self.backup_directory, source, destination) {
-                    Ok(state) => state,
-                    Err(err) => LinkPreviewState::Blocked {
-                        reason: format!("{err:#}"),
-                    },
-                };
-                Ok(LinkPreview {
-                    scope,
-                    source: source.to_path_buf(),
-                    destination: destination.to_path_buf(),
-                    state,
-                })
-            })
-            .collect()
+            .map(|item| item.preview)
+            .collect())
     }
 
     /// Apply selected links after checking the entire scope for blockers.
     ///
     /// Existing destinations are backed up before replacement. Runtime failures
-    /// can leave earlier links applied; application is not a transaction.
+    /// can leave earlier links applied. Application is not a transaction.
     pub fn apply(&self, scope: Scope) -> Result<()> {
-        let previews = self.preview(scope)?;
-        for preview in &previews {
-            preview.ensure_applicable()?;
+        Self::apply_configs(&[self], scope)
+    }
+
+    fn apply_link(&self, preview: &LinkPreview) -> Result<()> {
+        // Check again immediately before each mutation. Never back up a new
+        // arrival if the plan said we would create a link in an empty slot.
+        let state = inspect_destination(
+            &self.backup_directory,
+            &preview.source,
+            &preview.destination,
+        )?;
+        if state == LinkPreviewState::MissingSource {
+            bail!("source missing: {}", preview.source.printable());
         }
-        for preview in previews {
-            // Inspect again immediately before each mutation; a preview is not a lock.
-            let state = inspect_destination(
-                &self.backup_directory,
-                &preview.source,
-                &preview.destination,
-            )?;
-            if state == LinkPreviewState::MissingSource {
-                bail!("source missing: {}", preview.source.display());
-            }
-            if state == LinkPreviewState::Unchanged {
-                continue;
-            }
-            let parent = preview
-                .destination
-                .parent()
-                .context("destination has no parent")?;
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed creating {}", parent.display()))?;
-            backup_and_remove_if_exists(&self.backup_directory, &preview.destination)?;
-            create_symlink(&preview.source, &preview.destination)?;
+        if state == LinkPreviewState::Unchanged {
             log::info!(
-                "{} -> {}",
-                preview.destination.display(),
-                preview.source.display()
+                "unchanged {} -> {}",
+                preview.destination.printable(),
+                preview.source.printable()
+            );
+            return Ok(());
+        }
+        if state != preview.state {
+            bail!(
+                "{} changed during planning. Review the new state with --dry-run",
+                preview.destination.printable()
             );
         }
+        let parent = preview
+            .destination
+            .parent()
+            .context("destination has no parent")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating {}", parent.printable()))?;
+        if state == LinkPreviewState::Create {
+            create_symlink(&preview.source, &preview.destination)?;
+        } else {
+            backup::replace(&self.backup_directory, preview, parent)?;
+        }
+        log::info!(
+            "linked {} -> {}",
+            preview.destination.printable(),
+            preview.source.printable()
+        );
         Ok(())
     }
 }
@@ -368,9 +377,9 @@ impl LinkPreview {
     /// Fail when this link cannot be applied under the current credentials.
     pub fn ensure_applicable(&self) -> Result<()> {
         match &self.state {
-            LinkPreviewState::MissingSource => bail!("source missing: {}", self.source.display()),
+            LinkPreviewState::MissingSource => bail!("source missing: {}", self.source.printable()),
             LinkPreviewState::Blocked { reason } => {
-                bail!("{}: {}", self.destination.display(), reason)
+                bail!("{}: {}", self.destination.printable(), reason)
             }
             _ => Ok(()),
         }
@@ -380,27 +389,38 @@ impl LinkPreview {
 fn normalize_links(
     source_base: &Path,
     destination_base: &Path,
-    links: BTreeMap<PathBuf, RawLink>,
+    links: BTreeMap<RawPath, RawLink>,
 ) -> Result<BTreeMap<PathBuf, LinkConfig>> {
     let mut normalized = BTreeMap::new();
-    for (source, raw_link) in links {
+    for (RawPath(source), raw_link) in links {
+        let source = Path::new(&source);
         let (destinations, hosts) = raw_link.into_parts();
-        let resolved_source = resolve_against(source_base, &source)
-            .with_context(|| format!("failed resolving source {}", source.display()))?;
+        let resolved_source = resolve_against(source_base, source)
+            .with_context(|| format!("failed resolving source {}", source.printable()))?;
         let resolved_destinations = destinations
             .into_vec()
             .into_iter()
             .map(|destination| {
+                validate_destination_name(&destination)?;
                 resolve_against(destination_base, &destination).with_context(|| {
-                    format!("failed resolving destination {}", destination.display())
+                    format!("failed resolving destination {}", destination.printable())
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         if resolved_destinations.is_empty() {
-            bail!("source {} has no destinations", source.display());
+            bail!("source {} has no destinations", source.printable());
         }
         if hosts.iter().any(|host| host.trim().is_empty()) {
-            bail!("source {} has an empty hostname", source.display());
+            bail!("source {} has an empty hostname", source.printable());
+        }
+        if hosts
+            .iter()
+            .any(|host| host.contains(|c: char| c.is_whitespace() || c.is_control()))
+        {
+            bail!(
+                "source {} has whitespace or a control character in a hostname",
+                source.printable()
+            );
         }
         if normalized
             .insert(
@@ -414,7 +434,7 @@ fn normalize_links(
         {
             bail!(
                 "source {} is configured more than once after path resolution",
-                resolved_source.display()
+                resolved_source.printable()
             );
         }
     }
@@ -437,11 +457,11 @@ fn validate_unique_destinations(
                 {
                     bail!(
                         "destination {} is configured more than once ({} source {} and {} source {})",
-                        destination.display(),
+                        destination.printable(),
                         section_name(previous_scope),
-                        previous_source.display(),
+                        previous_source.printable(),
                         section_name(scope),
-                        source.display()
+                        source.printable()
                     );
                 }
             }
@@ -507,27 +527,106 @@ fn resolve_from_cwd(path: &Path) -> Result<PathBuf> {
     resolve_against(&cwd, path)
 }
 
+fn validate_destination_name(path: &Path) -> Result<()> {
+    // Trailing separators and "." force the OS to follow an existing
+    // directory symlink. They cannot name the new directory entry.
+    let name = path.to_string_lossy();
+    if !name.is_empty()
+        && matches!(
+            name.rsplit(std::path::is_separator).next(),
+            Some("" | "." | "..")
+        )
+    {
+        bail!(
+            "destination {} must end in a link name (remove the trailing separator, . or ..)",
+            path.printable()
+        );
+    }
+    Ok(())
+}
+
 fn resolve_against(base: &Path, path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().to_string_lossy().trim().is_empty() {
+        bail!("path must not be empty or blank");
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        bail!("path contains a null byte");
+    }
     let expanded = expand_tilde(path)?;
     #[cfg(windows)]
-    if let Some(name) = expanded.file_name() {
-        let name = name.to_string_lossy();
-        let stem = name.split('.').next().context("filename has no stem")?;
-        let short_name = stem.rsplit_once('~').is_some_and(|(_, suffix)| {
-            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-        });
-        if name.ends_with(['.', ' ']) || short_name {
-            bail!(
-                "Windows paths must use long filenames without trailing dots or spaces: {}",
-                expanded.display()
-            );
-        }
-    }
-    Ok(if expanded.is_absolute() {
+    validate_windows_path(&expanded)?;
+    let resolved = if expanded.is_absolute() {
         expanded
     } else {
         base.join(expanded)
-    })
+    };
+    // The OS interprets relative symlink targets from the destination's
+    // parent, not from the base supplied to from_yaml_str.
+    Ok(std::path::absolute(resolved)?)
+}
+
+#[cfg(windows)]
+fn validate_windows_path(path: &Path) -> Result<()> {
+    use std::path::{Component, Prefix};
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::Prefix(prefix)
+                if !path.has_root()
+                    || matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_)) =>
+            {
+                bail!(
+                    "use an absolute drive or network path: {}",
+                    path.printable()
+                )
+            }
+            Component::Normal(name) => {
+                validate_windows_name(&name.to_string_lossy(), components.peek().is_none())
+                    .with_context(|| format!("invalid path {}", path.printable()))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_name(name: &str, final_component: bool) -> Result<()> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let short = stem.rsplit_once('~').is_some_and(|(_, suffix)| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    // Existing parent aliases (including those in Windows' own TEMP path)
+    // are resolved by path_identity. Never replace a short-name alias itself.
+    if name.ends_with(['.', ' ']) || (final_component && short) {
+        bail!("Windows paths must use long filenames without trailing dots or spaces");
+    }
+    let upper = stem.to_ascii_uppercase();
+    let numbered_device = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    if numbered_device
+        || matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+    {
+        bail!("reserved Windows device name");
+    }
+    if name.contains(['<', '>', ':', '"', '|', '?', '*']) || name.chars().any(|ch| ch < ' ') {
+        bail!("invalid Windows filename character");
+    }
+    Ok(())
 }
 
 fn expand_tilde(path: &Path) -> Result<PathBuf> {
@@ -540,13 +639,20 @@ fn expand_tilde_with_home(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
         bail!("path must not be empty");
     };
     if first.as_os_str() == "~" {
-        let home = home.context("cannot expand ~: current user's home directory is unavailable")?;
-        return Ok(home.join(components.as_path()));
+        let home = home
+            .filter(|path| path.is_absolute())
+            .context("cannot expand ~: current user's home directory is unavailable or relative")?;
+        let suffix = components.as_path();
+        return Ok(if suffix.as_os_str().is_empty() {
+            home.to_owned()
+        } else {
+            home.join(suffix)
+        });
     }
     if first.as_os_str().to_string_lossy().starts_with('~') {
         bail!(
             "unsupported home path {}; use ~ or ~/ for the current user",
-            path.display()
+            path.printable()
         );
     }
     Ok(path.to_path_buf())
@@ -560,43 +666,45 @@ fn path_identity(path: &Path) -> Result<PathBuf> {
         Ok(metadata) if !metadata.file_type().is_symlink() => {
             return absolute
                 .canonicalize()
-                .with_context(|| format!("failed resolving {}", absolute.display()));
+                .with_context(|| format!("failed resolving {}", absolute.printable()));
         }
         Ok(_) => {}
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
         Err(err) => {
-            return Err(err).with_context(|| format!("failed inspecting {}", absolute.display()))
+            return Err(err).with_context(|| format!("failed inspecting {}", absolute.printable()))
         }
     }
     if absolute.file_name().is_none() {
         return absolute
             .canonicalize()
-            .with_context(|| format!("failed resolving {}", absolute.display()));
+            .with_context(|| format!("failed resolving {}", absolute.printable()));
     }
     let mut ancestor = absolute.parent().context("path has no parent")?;
     let mut suffix = Vec::new();
     let mut resolved = loop {
         match ancestor.canonicalize() {
             Ok(parent) => break parent,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 match fs::symlink_metadata(ancestor) {
-                    Ok(_) => bail!("dangling parent symlink {}", ancestor.display()),
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Ok(_) => bail!("dangling parent symlink {}", ancestor.printable()),
+                    Err(err)
+                        if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    }
                     Err(err) => {
                         return Err(err)
-                            .with_context(|| format!("failed inspecting {}", ancestor.display()))
+                            .with_context(|| format!("failed inspecting {}", ancestor.printable()))
                     }
                 }
                 suffix.push(
                     ancestor
                         .file_name()
-                        .with_context(|| format!("invalid parent {}", ancestor.display()))?,
+                        .with_context(|| format!("invalid parent {}", ancestor.printable()))?,
                 );
                 ancestor = ancestor.parent().context("path has no existing ancestor")?;
             }
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("failed resolving parent {}", ancestor.display()))
+                    .with_context(|| format!("failed resolving parent {}", ancestor.printable()))
             }
         }
     };
@@ -645,52 +753,16 @@ fn protected_paths(path: &Path) -> Result<BTreeSet<PathBuf>> {
                     pending.push(symlink_backup_target(entry)?);
                 }
                 Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
                 Err(err) => {
                     return Err(err)
-                        .with_context(|| format!("failed inspecting {}", entry.display()))
+                        .with_context(|| format!("failed inspecting {}", entry.printable()))
                 }
             }
         }
     }
     Ok(protected)
-}
-
-fn backup_and_remove_if_exists(backup_directory: &Path, destination: &Path) -> Result<()> {
-    let metadata = match fs::symlink_metadata(destination) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed inspecting {}", destination.display()));
-        }
-    };
-
-    let backup = unique_backup_path(backup_directory, destination)?;
-
-    if metadata.file_type().is_symlink() {
-        let target = symlink_backup_target(destination)?;
-        let kind = symlink_kind(&metadata);
-        create_symlink_with_kind(&target, &backup, kind)?;
-        remove_symlink(destination, kind)?;
-        return Ok(());
-    }
-
-    if metadata.is_file() {
-        move_or_copy_file(destination, &backup)?;
-        return Ok(());
-    }
-
-    if metadata.is_dir() {
-        fs::rename(destination, &backup)
-            .with_context(|| format!("failed moving {}", destination.display()))?;
-        return Ok(());
-    }
-
-    bail!(
-        "destination {} exists and is not a file/directory/symlink",
-        destination.display()
-    )
 }
 
 fn inspect_destination(
@@ -705,7 +777,7 @@ fn inspect_destination(
         }
         Err(err) => {
             return Err(err)
-                .with_context(|| format!("failed inspecting source {}", source.display()))
+                .with_context(|| format!("failed inspecting source {}", source.printable()))
         }
     };
     if source_metadata.is_dir() {
@@ -713,8 +785,8 @@ fn inspect_destination(
         if identity_key(path_identity(destination)?).starts_with(&source_id) {
             bail!(
                 "destination {} is inside source directory {}",
-                destination.display(),
-                source.display()
+                destination.printable(),
+                source.printable()
             );
         }
     }
@@ -729,7 +801,7 @@ fn inspect_destination(
         }
         Err(err) => {
             return Err(err).with_context(|| {
-                format!("failed inspecting destination {}", destination.display())
+                format!("failed inspecting destination {}", destination.printable())
             })
         }
     };
@@ -774,28 +846,29 @@ fn validate_directory_creatable(path: &Path) -> Result<fs::Metadata> {
         match fs::metadata(candidate) {
             Ok(metadata) => {
                 if !metadata.is_dir() {
-                    bail!("{} exists and is not a directory", candidate.display());
+                    bail!("{} exists and is not a directory", candidate.printable());
                 }
                 directory_is_writable(candidate, &metadata)?;
                 return Ok(metadata);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 match fs::symlink_metadata(candidate) {
-                    Ok(_) => bail!("{} exists and is not a directory", candidate.display()),
+                    Ok(_) => bail!("{} exists and is not a directory", candidate.printable()),
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
                     Err(err) => {
-                        return Err(err)
-                            .with_context(|| format!("failed inspecting {}", candidate.display()))
+                        return Err(err).with_context(|| {
+                            format!("failed inspecting {}", candidate.printable())
+                        })
                     }
                 }
             }
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("failed inspecting {}", candidate.display()))
+                    .with_context(|| format!("failed inspecting {}", candidate.printable()))
             }
         }
     }
-    bail!("no existing parent for {}", path.display())
+    bail!("no existing parent for {}", path.printable())
 }
 
 #[cfg(unix)]
@@ -816,15 +889,15 @@ fn validate_backup(
     ) {
         bail!(
             "destination parent is sticky and the current user does not own {}",
-            destination.display()
+            destination.printable()
         );
     }
     if metadata.dev() != backup_metadata.dev() && !metadata.file_type().is_symlink() {
         if metadata.is_dir() {
             bail!(
                 "cannot move directory {} across filesystems to {}",
-                destination.display(),
-                backup_directory.display()
+                destination.printable(),
+                backup_directory.printable()
             );
         }
         path_has_access(destination, libc::R_OK)
@@ -867,13 +940,13 @@ fn sticky_bit() -> u32 {
 #[cfg(unix)]
 fn directory_is_writable(path: &Path, _: &fs::Metadata) -> Result<()> {
     path_has_access(path, libc::W_OK | libc::X_OK)
-        .with_context(|| format!("{} is not writable or searchable", path.display()))
+        .with_context(|| format!("{} is not writable or searchable", path.printable()))
 }
 
 #[cfg(not(unix))]
 fn directory_is_writable(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     if metadata.permissions().readonly() {
-        bail!("{} is not writable", path.display());
+        bail!("{} is not writable", path.printable());
     }
     Ok(())
 }
@@ -889,45 +962,21 @@ fn path_has_access(path: &Path, mode: libc::c_int) -> Result<()> {
     Ok(())
 }
 
-fn unique_backup_path(backup_directory: &Path, destination: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(backup_directory)
-        .with_context(|| format!("failed creating {}", backup_directory.display()))?;
-
-    let timestamp = backup_timestamp(SystemTime::now())?;
-    let name = backup_name(destination);
-    let hash = path_hash(destination);
-    let backup = backup_directory.join(format!("{name}.{timestamp}.{hash:016x}.bak"));
-
-    match fs::symlink_metadata(&backup) {
-        Ok(_) => bail!("backup path {} already exists", backup.display()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(backup),
-        Err(err) => Err(err).with_context(|| format!("failed inspecting {}", backup.display())),
-    }
-}
-
-fn backup_timestamp(now: SystemTime) -> Result<String> {
-    let timestamp = OffsetDateTime::from(now)
-        .format(&Rfc3339)
-        .context("failed formatting backup timestamp")?;
-    Ok(timestamp.replace(':', "-"))
-}
-
 fn path_resolves_to_same_file(left: &Path, right: &Path) -> Result<bool> {
     match left.canonicalize() {
         Ok(left) => Ok(left
             == right
                 .canonicalize()
-                .with_context(|| format!("failed resolving {}", right.display()))?),
+                .with_context(|| format!("failed resolving {}", right.printable()))?),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => {
-            Err(err).with_context(|| format!("failed resolving symlink target {}", left.display()))
-        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed resolving symlink target {}", left.printable())),
     }
 }
 
 fn symlink_backup_target(destination: &Path) -> Result<PathBuf> {
     let target = fs::read_link(destination)
-        .with_context(|| format!("failed reading symlink {}", destination.display()))?;
+        .with_context(|| format!("failed reading symlink {}", destination.printable()))?;
     if target.is_absolute() {
         return Ok(target);
     }
@@ -938,111 +987,14 @@ fn symlink_backup_target(destination: &Path) -> Result<PathBuf> {
         .join(target))
 }
 
-fn backup_name(destination: &Path) -> String {
-    let raw = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("backup");
-    let sanitized: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-
-    if sanitized.is_empty() {
-        "backup".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn path_hash(path: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn move_or_copy_file(source: &Path, destination: &Path) -> Result<()> {
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::CrossesDevices => {
-            fs::copy(source, destination).with_context(|| {
-                format!(
-                    "failed copying {} -> {}",
-                    source.display(),
-                    destination.display()
-                )
-            })?;
-            fs::remove_file(source)
-                .with_context(|| format!("failed removing {}", source.display()))?;
-            Ok(())
-        }
-        Err(err) => Err(err).with_context(|| format!("failed moving {}", source.display())),
-    }
-}
-
 fn create_symlink(source: &Path, destination: &Path) -> Result<()> {
     symlink::symlink_auto(source, destination).with_context(|| {
         format!(
             "failed to create symlink {} -> {}",
-            destination.display(),
-            source.display()
+            destination.printable(),
+            source.printable()
         )
     })
-}
-
-#[derive(Clone, Copy)]
-enum SymlinkKind {
-    File,
-    #[cfg(windows)]
-    Dir,
-}
-
-#[cfg(windows)]
-fn symlink_kind(metadata: &fs::Metadata) -> SymlinkKind {
-    use std::os::windows::fs::FileTypeExt;
-
-    if metadata.file_type().is_symlink_dir() {
-        SymlinkKind::Dir
-    } else {
-        SymlinkKind::File
-    }
-}
-
-#[cfg(not(windows))]
-fn symlink_kind(_metadata: &fs::Metadata) -> SymlinkKind {
-    SymlinkKind::File
-}
-
-fn create_symlink_with_kind(source: &Path, destination: &Path, kind: SymlinkKind) -> Result<()> {
-    let result = match kind {
-        SymlinkKind::File => symlink::symlink_file(source, destination),
-        #[cfg(windows)]
-        SymlinkKind::Dir => symlink::symlink_dir(source, destination),
-    };
-    result.with_context(|| {
-        format!(
-            "failed to create symlink {} -> {}",
-            destination.display(),
-            source.display()
-        )
-    })
-}
-
-fn remove_symlink(path: &Path, kind: SymlinkKind) -> Result<()> {
-    // The existing link metadata carries the Windows file/dir distinction even
-    // for dangling links, so reuse it instead of probing the target.
-    let result = match kind {
-        SymlinkKind::File => symlink::remove_symlink_file(path),
-        #[cfg(windows)]
-        SymlinkKind::Dir => symlink::remove_symlink_dir(path),
-    };
-    result.with_context(|| format!("failed removing {}", path.display()))
 }
 
 #[cfg(test)]
@@ -1129,6 +1081,7 @@ mod tests {
             },
         );
         let config = DotConf {
+            config_file: None,
             backup_directory: PathBuf::from("/tmp/dot-conf-backups"),
             symlinks,
             sys_symlinks: BTreeMap::new(),
@@ -1137,6 +1090,35 @@ mod tests {
         let previews = config.preview(Scope::User).unwrap();
 
         assert!(previews.is_empty());
+    }
+
+    #[test]
+    fn windows_device_names_and_alternate_streams_are_not_link_names() {
+        for name in [
+            "nul",
+            "CoN.txt",
+            "aux .log",
+            "COM1",
+            "lpt².txt",
+            "file:stream",
+            "file?",
+            "bad.",
+            "dir ",
+        ] {
+            assert!(validate_windows_name(name, true).is_err(), "{name}");
+            assert!(validate_windows_name(name, false).is_err(), "{name}");
+        }
+        for name in [
+            ".gitconfig",
+            "console",
+            "compute",
+            "COM10.txt",
+            "含空格 的文件",
+        ] {
+            assert!(validate_windows_name(name, true).is_ok(), "{name}");
+        }
+        assert!(validate_windows_name("SHORT~1.ini", true).is_err());
+        assert!(validate_windows_name("RUNNER~1", false).is_ok());
     }
 
     #[cfg(windows)]

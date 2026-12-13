@@ -225,3 +225,65 @@ symlinks:
     assert!(!home.join(".vimrc").exists());
     assert!(!home.join(".config/backup").exists());
 }
+
+#[test]
+fn long_destination_names_are_backed_up_and_reported() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let name = format!("long-{}", "n".repeat(210));
+    write_file(&root.join("source"), "new");
+    write_file(&root.join(&name), "old");
+    write_file(
+        &root.join("config.yaml"),
+        &format!("backup_directory: backups\nsymlinks:\n  source: {name}\n"),
+    );
+    let output = dot_conf_with_home(&root.join("home"))
+        .current_dir(root)
+        .args(["-v", "config.yaml"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let backup = fs::read_dir(root.join("backups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "old");
+    assert_eq!(fs::read_to_string(root.join(&name)).unwrap(), "new");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains(backup.file_name().unwrap().to_str().unwrap()));
+    assert!(output.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_backup_directories_are_private_and_existing_permissions_are_respected() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("existing")).unwrap();
+    fs::set_permissions(root.join("existing"), fs::Permissions::from_mode(0o750)).unwrap();
+    write_file(&root.join("source"), "new");
+    write_file(&root.join("target"), "old");
+    write_file(
+        &root.join("config.yaml"),
+        "backup_directory: existing/backups\nsymlinks:\n  source: target\n",
+    );
+    let output = dot_conf_with_home(&root.join("home"))
+        .current_dir(root)
+        .arg("config.yaml")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    for (path, mode) in [("existing", 0o750), ("existing/backups", 0o700)] {
+        assert_eq!(
+            fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+}

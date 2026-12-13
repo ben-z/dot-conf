@@ -407,3 +407,164 @@ fn windows_ambiguous_final_names_are_rejected() {
         f.rejects_without_changes(&[&config], "Windows paths must use long filenames");
     }
 }
+
+#[test]
+fn ambiguous_destinations_are_rejected_before_any_backup() {
+    for destination in ["new/", "dir/", "dir/.", "dir/..", ".", "..", "   "] {
+        let f = Fixture::new();
+        f.write("a", "first");
+        f.write("b", "second");
+        f.write("dir/keep", "old");
+        f.write("target", "existing");
+        let config = f.write(
+            "config.yaml",
+            &format!("backup_directory: backups\nsymlinks:\n  a: target\n  b: '{destination}'\n"),
+        );
+        f.rejects_without_changes(&[&config], "destination");
+    }
+}
+
+#[test]
+fn configs_cannot_replace_a_loaded_file_or_its_parent() {
+    for destination in ["config.yaml", "other/config.yaml", "other"] {
+        let f = Fixture::new();
+        f.write("source", "new");
+        let config = f.write(
+            "config.yaml",
+            &format!("backup_directory: backups\nsymlinks:\n  source: {destination}\n"),
+        );
+        let other = f.write("other/config.yaml", "backup_directory: backups\n");
+        f.rejects_without_changes(&[&config, &other], "config file");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn protect_the_supplied_config_symlink_and_its_real_target() {
+    for destination in ["alias", "actual/config.yaml", "actual"] {
+        let f = Fixture::new();
+        f.write("source", "new");
+        f.write(
+            "actual/config.yaml",
+            &format!("backup_directory: backups\nsymlinks:\n  source: {destination}\n"),
+        );
+        std::os::unix::fs::symlink("actual/config.yaml", f.path("alias")).unwrap();
+        f.rejects_without_changes(&[&f.path("alias")], "config file");
+    }
+}
+
+#[test]
+fn replacing_the_home_directory_is_rejected() {
+    for destination in ["'~'", "home", "home/../home"] {
+        let f = Fixture::new();
+        f.write("source", "new");
+        f.write("home/keep", "existing");
+        let config = f.write(
+            "config.yaml",
+            &format!("backup_directory: backups\nsymlinks:\n  source: {destination}\n"),
+        );
+        f.rejects_without_changes(&[&config], "home directory");
+    }
+}
+
+#[test]
+fn invalid_link_options_identify_the_problem() {
+    for (entry, issue) in [
+        ("{destination: target, hostname: laptop}", "unknown field"),
+        ("{host: laptop}", "missing field"),
+        (
+            "{destination: target, destinations: [extra]}",
+            "duplicate field",
+        ),
+        ("{destination: target, hosts: []}", "empty host"),
+        ("{destination: target, host: ' abc '}", "whitespace"),
+        ("null", "destination"),
+        ("[null]", "string"),
+        ("{destination: target, host: null}", "string"),
+        ("{destination: target, host: [null]}", "string"),
+    ] {
+        let f = Fixture::new();
+        f.write("source", "new");
+        let config = f.write(
+            "config.yaml",
+            &format!("backup_directory: backups\nsymlinks:\n  source: {entry}\n"),
+        );
+        f.rejects_without_changes(&[&config], issue);
+        let output = f.run(&[&config], &[]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("untagged enum"), "{error}");
+    }
+}
+
+#[test]
+fn equivalent_yaml_source_keys_cannot_silently_override_an_entry() {
+    for alias in ["dir//source", "dir/./source", "dir/source/"] {
+        let f = Fixture::new();
+        f.write("dir/source", "new");
+        let config = f.write(
+            "config.yaml",
+            &format!("backup_directory: backups\nsymlinks:\n  dir/source: one\n  {alias}: two\n"),
+        );
+        f.rejects_without_changes(&[&config], "configured more than once");
+    }
+}
+
+#[test]
+fn unsupported_tags_cannot_turn_into_literal_paths() {
+    let f = Fixture::new();
+    f.write("source", "new");
+    f.write("target", "original");
+    for yaml in [
+        "backup_directory: backups\nsymlinks:\n  source: !include target\n",
+        "backup_directory: !env BACKUPS\nsymlinks:\n  source: target\n",
+    ] {
+        let config = f.write("config.yaml", yaml);
+        f.rejects_without_changes(&[&config], "failed parsing YAML");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_home_symlink_reached_through_an_alias_cannot_be_replaced() {
+    let f = Fixture::new();
+    f.write("source", "new");
+    f.write("actual/keep", "home");
+    fs::create_dir(f.path("via")).unwrap();
+    std::os::unix::fs::symlink("../actual", f.path("via/user")).unwrap();
+    std::os::unix::fs::symlink("via/user", f.path("home")).unwrap();
+    let config = f.write(
+        "config.yaml",
+        "backup_directory: backups\nsymlinks:\n  source: via/user\n",
+    );
+    f.rejects_without_changes(&[&config], "home directory");
+}
+
+#[test]
+fn booleans_are_not_backup_directory_names() {
+    for value in ["false", "true", "null", "42"] {
+        let f = Fixture::new();
+        f.write("source", "new");
+        f.write("target", "old");
+        let config = f.write(
+            "config.yaml",
+            &format!("backup_directory: {value}\nsymlinks:\n  source: target\n"),
+        );
+        f.rejects_without_changes(&[&config], "backup_directory");
+    }
+}
+
+#[test]
+fn unquoted_scalars_cannot_select_sources_named_after_yaml_values() {
+    for value in ["false", "true", "null", "42", "1.5"] {
+        let f = Fixture::new();
+        f.write(value, "new");
+        f.write("target", "old");
+        for section in ["symlinks", "sys_symlinks"] {
+            let config = f.write(
+                "config.yaml",
+                &format!("backup_directory: backups\n{section}:\n  {value}: target\n"),
+            );
+            f.rejects_without_changes(&[&config], "a path string");
+        }
+    }
+}

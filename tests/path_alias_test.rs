@@ -216,3 +216,34 @@ fn explicit_null_host_filters_are_rejected() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_target_cannot_break_a_link_reported_as_unchanged() {
+    let f = Fixture::new();
+    f.write("old", "existing");
+    f.write("new", "replacement");
+    std::os::unix::fs::symlink("old", f.path("middle")).unwrap();
+    std::os::unix::fs::symlink("middle", f.path("alias")).unwrap();
+    f.config("a.yaml", "backups", &[("old", "alias")]);
+    f.config("b.yaml", "backups", &[("new", "middle")]);
+    f.rejects_without_changes(&["a.yaml", "b.yaml"], "unchanged link");
+}
+
+#[test]
+fn directory_cycles_across_scopes_and_configs_are_rejected() {
+    let f = Fixture::new();
+    for name in ["one", "two", "three"] {
+        f.write(&format!("{name}/keep"), "original");
+    }
+    f.config(
+        "a.yaml",
+        "backups",
+        &[("one", "two/nested/first"), ("two", "three/second")],
+    );
+    f.write(
+        "b.yaml",
+        "backup_directory: backups\nsys_symlinks:\n  three: one/third\n",
+    );
+    f.rejects_without_changes(&["a.yaml", "b.yaml"], "directory cycle");
+}

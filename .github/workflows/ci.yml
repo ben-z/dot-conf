@@ -1,20 +1,31 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [master]
+
+permissions:
+  contents: read
 
 jobs:
   audit:
     name: audit dependencies
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@cargo-audit
       - name: Audit dependencies
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit --deny warnings
+
+  msrv:
+    name: check minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --locked --all-targets --all-features
 
   test:
     name: test (${{ matrix.os }})
@@ -25,7 +36,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -47,3 +58,13 @@ jobs:
       - name: Check installer
         if: runner.os != 'Windows'
         run: bash -n scripts/install.sh
+
+      - name: Lint installer
+        if: runner.os == 'Linux'
+        run: shellcheck scripts/install.sh
+
+      - name: Check documentation
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --all-features

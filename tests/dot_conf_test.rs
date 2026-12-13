@@ -672,3 +672,48 @@ fn applies_system_scope_only() {
         assert!(!home.join(".config/backup").exists());
     });
 }
+
+#[test]
+fn relative_library_bases_produce_absolute_targets_in_nested_directories() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let base = Path::new(tmp.path().file_name().unwrap());
+    write_file(&base.join("repo/source"), "new");
+    let cfg = DotConf::from_yaml_str(
+        "backup_directory: saved\nsymlinks:\n  source: nested/target\n",
+        &base.join("repo"),
+        &base.join("destination"),
+    )
+    .unwrap();
+    let plan = cfg.preview(Scope::All).unwrap();
+    assert!(plan[0].source.is_absolute() && plan[0].destination.is_absolute());
+    cfg.apply(Scope::All).unwrap();
+    let dest = base.join("destination/nested/target");
+    assert_eq!(fs::read_to_string(dest).unwrap(), "new");
+    assert_eq!(
+        cfg.preview(Scope::All).unwrap()[0].state,
+        LinkPreviewState::Unchanged
+    );
+}
+
+#[test]
+fn quoted_scalar_names_remain_valid_paths() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    write_file(&root.join("true"), "new");
+    write_file(&root.join("42"), "old");
+    let cfg = DotConf::from_yaml_str(
+        "backup_directory: 'false'\nsymlinks:\n  'true': '42'\n",
+        root,
+        root,
+    )
+    .unwrap();
+    cfg.apply(Scope::All).unwrap();
+    assert_eq!(fs::read_to_string(root.join("42")).unwrap(), "new");
+    let backup = fs::read_dir(root.join("false"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read_to_string(backup).unwrap(), "old");
+}

@@ -1,7 +1,7 @@
 //! Read-only checks for one link, shared by planning and the last check
 //! immediately before applying a change.
 use crate::display::Printable;
-use crate::paths::{identity_key, path_identity, symlink_backup_target};
+use crate::paths::{entry_key, entry_metadata, identity_key, symlink_target};
 use crate::LinkPreviewState;
 use anyhow::{bail, Context, Result};
 
@@ -28,7 +28,7 @@ pub(super) fn inspect_destination(
     };
     if source_metadata.is_dir() {
         let source_id = identity_key(source.canonicalize()?);
-        if identity_key(path_identity(destination)?).starts_with(&source_id) {
+        if entry_key(destination)?.starts_with(&source_id) {
             bail!(
                 "destination {} is inside source directory {}",
                 destination.printable(),
@@ -36,23 +36,13 @@ pub(super) fn inspect_destination(
             );
         }
     }
-    let metadata = match fs::symlink_metadata(destination) {
-        Ok(metadata) => metadata,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            validate_directory_creatable(
-                destination.parent().context("destination has no parent")?,
-            )
-            .context("destination parent")?;
-            return Ok(LinkPreviewState::Create);
-        }
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("failed inspecting destination {}", destination.printable())
-            })
-        }
+    let parent = destination.parent().context("destination has no parent")?;
+    let Some(metadata) = entry_metadata(destination)? else {
+        writable_parent(parent).context("destination parent")?;
+        return Ok(LinkPreviewState::Create);
     };
     let target = if metadata.file_type().is_symlink() {
-        let target = symlink_backup_target(destination)?;
+        let target = symlink_target(destination)?;
         if path_resolves_to_same_file(&target, source)? {
             return Ok(LinkPreviewState::Unchanged);
         }
@@ -63,10 +53,8 @@ pub(super) fn inspect_destination(
     if !(metadata.is_file() || metadata.is_dir() || target.is_some()) {
         bail!("destination exists and is not a file/directory/symlink");
     }
-    let backup_metadata =
-        validate_directory_creatable(backup_directory).context("backup directory")?;
-    let parent = destination.parent().context("destination has no parent")?;
-    let parent_metadata = validate_directory_creatable(parent).context("destination parent")?;
+    let backup_metadata = writable_parent(backup_directory).context("backup directory")?;
+    let parent_metadata = writable_parent(parent).context("destination parent")?;
     validate_backup(
         backup_directory,
         destination,
@@ -87,7 +75,7 @@ pub(super) fn inspect_destination(
     })
 }
 
-fn validate_directory_creatable(path: &Path) -> Result<fs::Metadata> {
+fn writable_parent(path: &Path) -> Result<fs::Metadata> {
     for candidate in path.ancestors() {
         match fs::metadata(candidate) {
             Ok(metadata) => {
@@ -98,14 +86,8 @@ fn validate_directory_creatable(path: &Path) -> Result<fs::Metadata> {
                 return Ok(metadata);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                match fs::symlink_metadata(candidate) {
-                    Ok(_) => bail!("{} exists and is not a directory", candidate.printable()),
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(err).with_context(|| {
-                            format!("failed inspecting {}", candidate.printable())
-                        })
-                    }
+                if entry_metadata(candidate)?.is_some() {
+                    bail!("{} exists and is not a directory", candidate.printable());
                 }
             }
             Err(err) => {

@@ -1,11 +1,9 @@
 //! Conflicts between links, including aliases and directory cycles.
 use crate::display::Printable;
-use crate::paths::{identity_key, path_identity, symlink_backup_target};
+use crate::paths::{entry, entry_key, identity_key, symlink_target};
 use crate::{DotConf, LinkPlan, LinkPreviewState, PlannedLink};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 type Destinations<'a> = BTreeMap<PathBuf, &'a PlannedLink>;
@@ -18,7 +16,7 @@ impl LinkPlan {
         let mut destinations = Destinations::new();
         for item in &self.links {
             let destination = &item.preview.destination;
-            let id = identity_key(path_identity(destination)?);
+            let id = entry_key(destination)?;
             if id.parent().is_none() {
                 bail!("cannot replace filesystem root {}", destination.printable());
             }
@@ -49,84 +47,102 @@ impl LinkPlan {
             }
         }
 
-        // Look up the ancestors of each dependency in the destination index.
-        // Comparing every destination with every dependency is quadratic.
         let mut checked = BTreeSet::new();
-        let mut protect = |kind, path: &Path| -> Result<()> {
-            if checked.insert(path.to_owned()) {
-                for dependency in protected_paths(path)? {
-                    check_dependency(&destinations, kind, path, &dependency)?;
+        let mut protect = |path: &Path, purpose| -> Result<()> {
+            if let Some(conflict) = first_conflict(path, &destinations, &mut checked)? {
+                let original = &conflict.preview.destination;
+                if conflict.preview.source == path && entry_key(path)? == entry_key(original)? {
+                    bail!(
+                        "source and destination are the same path: {}",
+                        original.printable()
+                    );
                 }
+                bail!(
+                    "destination {} would move or retarget {purpose} {}",
+                    original.printable(),
+                    path.printable()
+                );
             }
             Ok(())
         };
         for config in configs {
             if let Some(file) = &config.config_file {
-                protect("config file", file)?;
+                protect(file, "config file")?;
             }
         }
-        if let Some(home) = std::env::home_dir().filter(|path| path.is_absolute()) {
-            protect("home directory", &home)?;
+        if let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) {
+            protect(&home, "home directory")?;
         }
-        protect("working directory", &std::env::current_dir()?)?;
+        protect(&std::env::current_dir()?, "working directory")?;
         for item in &self.links {
             let link = &item.preview;
             protect(
-                "backup directory",
                 &configs[item.config_index].backup_directory,
+                "backup directory",
             )?;
-            protect("source", &link.source)?;
+            protect(&link.source, "source")?;
             protect(
-                "destination parent",
                 link.destination
                     .parent()
                     .context("destination has no parent")?,
+                "destination parent",
             )?;
-            if link.state == LinkPreviewState::Unchanged {
-                // A currently correct link can resolve through a different
-                // destination that this same plan intends to replace.
-                let target = symlink_backup_target(&link.destination)?;
-                for dependency in protected_paths(&target)? {
-                    check_dependency(
-                        &destinations,
-                        "unchanged link",
-                        &link.destination,
-                        &dependency,
-                    )?;
+        }
+        check_directory_cycles(&destinations)?;
+
+        // A correct link may resolve through other correct links, but none
+        // of its dependencies can be replaced during this run.
+        destinations.retain(|_, item| item.preview.state != LinkPreviewState::Unchanged);
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        for item in &self.links {
+            if item.preview.state == LinkPreviewState::Unchanged {
+                let link = &item.preview.destination;
+                let target = symlink_target(link)?;
+                if let Some(conflict) = first_conflict(&target, &destinations, &mut checked)? {
+                    bail!(
+                        "destination {} would move or retarget unchanged link {}",
+                        conflict.preview.destination.printable(),
+                        link.printable()
+                    );
                 }
             }
         }
-        check_directory_cycles(&destinations)
+        Ok(())
     }
 }
 
-fn check_dependency(
-    destinations: &Destinations<'_>,
-    kind: &str,
+// Inspect each spelling of a parent once per plan. Read relative link targets
+// from the real parent so cycles like "sub/../link" cannot grow indefinitely.
+// Case folding is for comparisons only, never for a filesystem operation.
+fn first_conflict<'a>(
     path: &Path,
-    dependency: &Path,
-) -> Result<()> {
-    for ancestor in dependency.ancestors() {
-        if let Some(item) = destinations.get(ancestor) {
-            let original = &item.preview.destination;
-            if kind == "source" && identity_key(path_identity(path)?) == ancestor {
-                bail!(
-                    "source and destination are the same path: {}",
-                    original.printable()
-                );
+    destinations: &Destinations<'a>,
+    checked: &mut BTreeSet<PathBuf>,
+) -> Result<Option<&'a PlannedLink>> {
+    if checked.contains(path) {
+        return Ok(None);
+    }
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        for component in path.components().as_path().ancestors() {
+            if !checked.insert(component.to_owned()) {
+                break;
             }
-            if kind == "unchanged link" && item.preview.state == LinkPreviewState::Unchanged {
-                continue;
+            let id = entry(component)?;
+            if id.is_symlink {
+                pending.push(symlink_target(&id.path)?);
             }
-            bail!(
-                "destination {} would move or retarget {} {}",
-                original.printable(),
-                kind,
-                path.printable()
-            );
+            if let Some(item) = identity_key(id.path)
+                .ancestors()
+                .find_map(|p| destinations.get(p))
+            {
+                return Ok(Some(item));
+            }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // A link inside B pointing to A and one inside A pointing to B are unsafe
@@ -170,31 +186,4 @@ fn check_directory_cycles(destinations: &Destinations<'_>) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn protected_paths(path: &Path) -> Result<BTreeSet<PathBuf>> {
-    let mut pending = vec![std::path::absolute(path)?];
-    let mut visited = BTreeSet::new();
-    let mut protected = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        if !visited.insert(path_identity(&path)?) {
-            continue;
-        }
-        for entry in path.ancestors() {
-            protected.insert(identity_key(path_identity(entry)?));
-            match fs::symlink_metadata(entry) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    pending.push(symlink_backup_target(entry)?);
-                }
-                Ok(_) => {}
-                Err(err)
-                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("failed inspecting {}", entry.printable()))
-                }
-            }
-        }
-    }
-    Ok(protected)
 }

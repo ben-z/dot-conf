@@ -85,7 +85,7 @@ fn validate_windows_name(name: &str, final_component: bool) -> Result<()> {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
     });
     // Existing parent aliases (including those in Windows' own TEMP path)
-    // are resolved by path_identity. Never replace a short-name alias itself.
+    // are resolved by entry. Never replace a short-name alias itself.
     if name.ends_with(['.', ' ']) || (final_component && short) {
         bail!("Windows paths must use long filenames without trailing dots or spaces");
     }
@@ -138,63 +138,65 @@ fn expand_tilde(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-// Resolve parent aliases without following the final symlink, which is the entry
-// that will be replaced. Missing parents are resolved from their nearest ancestor.
-pub(super) fn path_identity(path: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    match fs::symlink_metadata(&absolute) {
-        Ok(metadata) if !metadata.file_type().is_symlink() => {
-            return absolute
-                .canonicalize()
-                .with_context(|| format!("failed resolving {}", absolute.printable()));
+/// Identity of an entry, following its parents but never its final symlink.
+pub(super) struct Entry {
+    pub path: PathBuf,
+    pub is_symlink: bool,
+}
+
+pub(super) fn entry_key(path: &Path) -> Result<PathBuf> {
+    Ok(identity_key(entry(path)?.path))
+}
+
+pub(super) fn entry(path: &Path) -> Result<Entry> {
+    // A trailing slash would make even symlink_metadata follow the final
+    // symlink. Inspect the entry without changing the user's actual path.
+    let path = path.components().as_path();
+    let metadata = entry_metadata(path)?;
+    let is_symlink = metadata.as_ref().is_some_and(fs::Metadata::is_symlink);
+    let resolved = if (!is_symlink && metadata.is_some()) || path.file_name().is_none() {
+        path.canonicalize()
+            .with_context(|| format!("failed resolving {}", path.printable()))?
+    } else {
+        resolve_parent(path)?
+    };
+    Ok(Entry {
+        path: resolved,
+        is_symlink,
+    })
+}
+
+pub(super) fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
         }
-        Ok(_) => {}
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed inspecting {}", absolute.printable()))
-        }
+        Err(err) => Err(err).with_context(|| format!("failed inspecting {}", path.printable())),
     }
-    if absolute.file_name().is_none() {
-        return absolute
-            .canonicalize()
-            .with_context(|| format!("failed resolving {}", absolute.printable()));
-    }
-    let mut ancestor = absolute.parent().context("path has no parent")?;
-    let mut suffix = Vec::new();
-    let mut resolved = loop {
-        match ancestor.canonicalize() {
-            Ok(parent) => break parent,
+}
+
+// Keep missing components relative to the closest real parent. A missing
+// directory followed by ".." cannot be safely collapsed before creation.
+fn resolve_parent(path: &Path) -> Result<PathBuf> {
+    for parent in path.ancestors().skip(1) {
+        match parent.canonicalize() {
+            Ok(real) => return Ok(real.join(path.strip_prefix(parent)?)),
             Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                match fs::symlink_metadata(ancestor) {
-                    Ok(_) => bail!("dangling parent symlink {}", ancestor.printable()),
-                    Err(err)
-                        if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    }
-                    Err(err) => {
-                        return Err(err)
-                            .with_context(|| format!("failed inspecting {}", ancestor.printable()))
-                    }
+                if entry_metadata(parent)?.is_some() {
+                    bail!("dangling parent symlink {}", parent.printable());
                 }
-                suffix.push(
-                    ancestor
-                        .file_name()
-                        .with_context(|| format!("invalid parent {}", ancestor.printable()))?,
-                );
-                ancestor = ancestor.parent().context("path has no existing ancestor")?;
+                if parent.file_name().is_none() {
+                    bail!("invalid parent {}", parent.printable());
+                }
             }
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("failed resolving parent {}", ancestor.printable()))
+                    .with_context(|| format!("failed resolving parent {}", parent.printable()))
             }
         }
-    };
-    for component in suffix.into_iter().rev() {
-        resolved.push(component);
     }
-    if let Some(name) = absolute.file_name() {
-        resolved.push(name);
-    }
-    Ok(resolved)
+    bail!("path has no existing parent: {}", path.printable())
 }
 
 // macOS and Windows configs reject case/Unicode aliases conservatively, including
@@ -218,7 +220,7 @@ pub(super) fn identity_key(path: PathBuf) -> PathBuf {
     }
 }
 
-pub(super) fn symlink_backup_target(destination: &Path) -> Result<PathBuf> {
+pub(super) fn symlink_target(destination: &Path) -> Result<PathBuf> {
     let target = fs::read_link(destination)
         .with_context(|| format!("failed reading symlink {}", destination.printable()))?;
     Ok(resolve_target(destination, &target))

@@ -160,3 +160,49 @@ fn directory_cycles_across_scopes_and_configs_are_rejected() {
     );
     f.rejects_without_changes(&["a.yaml", "b.yaml"], "directory cycle");
 }
+
+#[cfg(unix)]
+#[test]
+fn trailing_separators_cannot_hide_an_alias_that_the_plan_replaces() {
+    use std::os::unix::fs::symlink;
+
+    for alias in ["alias/", "alias//", "alias/./"] {
+        for role in ["source", "backup directory", "unchanged link"] {
+            let f = Fixture::empty();
+            f.write("old/keep", "old");
+            f.write("new/keep", "new");
+            f.write("destination", "original");
+            symlink("old", f.path("alias")).unwrap();
+            symlink(alias, f.path("correct")).unwrap();
+            f.config("one.yaml", "backups", &[("new", "alias")]);
+            match role {
+                "source" => f.config("two.yaml", "backups", &[(alias, "destination")]),
+                "backup directory" => f.config("two.yaml", alias, &[("new/keep", "destination")]),
+                _ => f.config("two.yaml", "backups", &[("old", "correct")]),
+            }
+            f.rejects_without_changes(&["one.yaml", "two.yaml"], role);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trailing_separator_on_home_cannot_hide_a_symlink() {
+    let f = Fixture::empty();
+    f.write("old/keep", "old");
+    f.write("new/keep", "new");
+    std::os::unix::fs::symlink("old", f.path("home")).unwrap();
+    f.config("config.yaml", "backups", &[("new", "home")]);
+    let before = common::snapshot(f.root());
+    for args in [&["-n", "config.yaml"][..], &["config.yaml"]] {
+        let out = f
+            .command()
+            .env("HOME", f.path("home/"))
+            .args(args)
+            .output()
+            .unwrap();
+        common::assert_failure(&out);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("home directory"));
+        assert_eq!(common::snapshot(f.root()), before);
+    }
+}

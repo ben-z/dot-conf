@@ -1,7 +1,8 @@
 //! Select links in application order and capture the filesystem state once.
 use crate::inspect::inspect_destination;
-use crate::{DotConf, LinkConfig, LinkPreview, LinkPreviewState, LinkScope, Scope};
+use crate::{DotConf, LinkPreview, LinkPreviewState, LinkScope, Scope};
 use anyhow::{anyhow, Context, Result};
+use serde::Serialize;
 use std::path::PathBuf;
 
 /// The result of previewing one or more configurations together.
@@ -25,9 +26,10 @@ pub struct PlannedLink {
 }
 
 /// A configured source whose host filter did not match.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct SkippedSource {
     /// Zero-based index into the configurations supplied to [`DotConf::plan`].
+    #[serde(skip)]
     pub config_index: usize,
     /// The section that contains this source.
     pub scope: LinkScope,
@@ -51,38 +53,7 @@ impl DotConf {
         let mut plan = LinkPlan::default();
         for &section in sections {
             for (config_index, config) in configs.iter().enumerate() {
-                let sources = match section {
-                    LinkScope::User => &config.symlinks,
-                    LinkScope::System => &config.sys_symlinks,
-                };
-                for (source, link) in sources {
-                    if !link_applies_to_current_host(link, &mut plan.hostname)? {
-                        plan.skipped.push(SkippedSource {
-                            config_index,
-                            scope: section,
-                            source: source.clone(),
-                            destinations: link.destinations.clone(),
-                            hosts: link.hosts.clone(),
-                        });
-                        continue;
-                    }
-                    for destination in &link.destinations {
-                        let state =
-                            inspect_destination(&config.backup_directory, source, destination)
-                                .unwrap_or_else(|err| LinkPreviewState::Blocked {
-                                    reason: format!("{err:#}"),
-                                });
-                        plan.links.push(PlannedLink {
-                            config_index,
-                            preview: LinkPreview {
-                                scope: section,
-                                source: source.clone(),
-                                destination: destination.clone(),
-                                state,
-                            },
-                        });
-                    }
-                }
+                plan.inspect_section(config, config_index, section)?;
             }
         }
         plan.validate(configs)?;
@@ -92,6 +63,70 @@ impl DotConf {
             configs.len()
         );
         Ok(plan)
+    }
+}
+
+impl LinkPlan {
+    /// Each link that prevents application, with its input configuration index.
+    /// Use this to report every actionable problem in application order.
+    pub fn blockers(&self) -> impl Iterator<Item = (usize, anyhow::Error)> + '_ {
+        self.links.iter().filter_map(|item| {
+            item.preview
+                .ensure_applicable()
+                .err()
+                .map(|error| (item.config_index, error))
+        })
+    }
+
+    fn inspect_section(
+        &mut self,
+        config: &DotConf,
+        config_index: usize,
+        scope: LinkScope,
+    ) -> Result<()> {
+        let sources = match scope {
+            LinkScope::User => &config.symlinks,
+            LinkScope::System => &config.sys_symlinks,
+        };
+        for (source, link) in sources {
+            if !self.matches_host(&link.hosts)? {
+                self.skipped.push(SkippedSource {
+                    config_index,
+                    scope,
+                    source: source.clone(),
+                    destinations: link.destinations.clone(),
+                    hosts: link.hosts.clone(),
+                });
+                continue;
+            }
+            for destination in &link.destinations {
+                let state = inspect_destination(&config.backup_directory, source, destination)
+                    .unwrap_or_else(|err| LinkPreviewState::Blocked {
+                        reason: format!("{err:#}"),
+                    });
+                self.links.push(PlannedLink {
+                    config_index,
+                    preview: LinkPreview {
+                        scope,
+                        source: source.clone(),
+                        destination: destination.clone(),
+                        state,
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_host(&mut self, hosts: &[String]) -> Result<bool> {
+        if hosts.is_empty() {
+            return Ok(true);
+        }
+        let hostname = match &self.hostname {
+            Some(name) => name,
+            None => self.hostname.insert(current_hostname()?),
+        };
+        Ok(host_matches(hosts, hostname))
     }
 }
 
@@ -107,87 +142,43 @@ fn current_hostname() -> Result<String> {
         })
 }
 
-fn host_matches(hosts: &[String], current_host: &str) -> bool {
-    let (current_short, _) = hostname_parts(current_host);
-
-    hosts.iter().any(|host| {
-        let (_, host_is_fqdn) = hostname_parts(host);
-        if host_is_fqdn {
-            host.eq_ignore_ascii_case(current_host)
-        } else {
-            host.eq_ignore_ascii_case(current_short)
-        }
-    })
-}
-
-fn hostname_parts(hostname: &str) -> (&str, bool) {
-    hostname
-        .split_once('.')
-        .map_or((hostname, false), |(short, _)| (short, true))
-}
-
-fn link_applies_to_current_host(
-    link: &LinkConfig,
-    current_host: &mut Option<String>,
-) -> Result<bool> {
-    if link.hosts.is_empty() {
-        return Ok(true);
-    }
-    if current_host.is_none() {
-        *current_host = Some(current_hostname()?);
-    }
-    let hostname = current_host.as_deref().expect("hostname was initialized");
-    Ok(host_matches(&link.hosts, hostname))
+fn host_matches(hosts: &[String], current: &str) -> bool {
+    let short = current.split_once('.').map_or(current, |(name, _)| name);
+    hosts
+        .iter()
+        .any(|host| host.eq_ignore_ascii_case(current) || host.eq_ignore_ascii_case(short))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::path::Path;
+
     #[test]
-    fn host_matching_accepts_short_and_fully_qualified_forms() {
-        assert!(host_matches(
-            &[String::from("workstation")],
-            "workstation.example.test"
-        ));
-        assert!(host_matches(
-            &[String::from("workstation.example.test")],
-            "workstation.example.test"
-        ));
-        assert!(host_matches(
-            &[String::from("WORKSTATION")],
-            "workstation.example.test"
-        ));
-        assert!(!host_matches(
-            &[String::from("workstation.example.test")],
-            "workstation"
-        ));
-        assert!(host_matches(&[String::from("workstation")], "workstation"));
-        assert!(!host_matches(
-            &[String::from("workstation.other.test")],
-            "workstation.example.test"
-        ));
+    fn only_short_filters_match_across_domains() {
+        for (filter, current, expected) in [
+            ("work", "work", true),
+            ("WORK", "work.example.org", true),
+            ("work.example.org", "WORK.example.org", true),
+            ("work.example.org", "work", false),
+            ("work.example.org", "work.other.org", false),
+            ("work", "workstation.example.org", false),
+        ] {
+            assert_eq!(
+                host_matches(&[filter.into()], current),
+                expected,
+                "{filter} against {current}"
+            );
+        }
     }
 
     #[test]
     fn preview_respects_host_filters() {
-        let mut symlinks = BTreeMap::new();
-        symlinks.insert(
-            PathBuf::from("/definitely/missing/source"),
-            LinkConfig {
-                destinations: vec![PathBuf::from("/definitely/missing/destination")],
-                hosts: vec![String::from("definitely-not-this-host.invalid")],
-            },
-        );
-        let config = DotConf {
-            config_file: None,
-            backup_directory: PathBuf::from("/tmp/dot-conf-backups"),
-            symlinks,
-            sys_symlinks: BTreeMap::new(),
-        };
-
-        let previews = config.preview(Scope::User).unwrap();
-
-        assert!(previews.is_empty());
+        let base = Path::new(".");
+        let config = DotConf::from_yaml_str(
+            "backup_directory: backups\nsymlinks:\n  missing: {destination: target, host: definitely-not-this-host.invalid}\n",
+            base, base,
+        ).unwrap();
+        assert!(config.preview(Scope::User).unwrap().is_empty());
     }
 }

@@ -39,18 +39,17 @@ impl DotConf {
     /// changes already made to earlier links.
     pub fn apply_configs(configs: &[&Self], scope: Scope) -> Result<()> {
         let plan = Self::plan(configs, scope)?;
-        let mut blockers = Vec::new();
-        for item in &plan.links {
-            if let Err(error) = item.preview.ensure_applicable() {
-                let config = configs[item.config_index];
-                let label = config
+        let blockers: Vec<_> = plan
+            .blockers()
+            .map(|(index, error)| {
+                let label = configs[index]
                     .config_file
                     .as_ref()
                     .map(|file| format!("{}: ", file.printable()))
                     .unwrap_or_default();
-                blockers.push(format!("  {label}{error:#}"));
-            }
-        }
+                format!("  {label}{error:#}")
+            })
+            .collect();
         if !blockers.is_empty() {
             bail!(
                 "no files changed. Resolve the following before applying:\n{}",

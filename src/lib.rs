@@ -46,13 +46,15 @@ use std::path::PathBuf;
 /// [`Scope::All`] applies system links first, so a system-link failure aborts
 /// before user state is touched. That ordering is part of the failure behavior
 /// covered by integration tests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Scope {
     /// Apply system links, then user links.
     All,
     /// Apply user links only.
     User,
     /// Apply system links only.
+    #[serde(rename = "system")]
     Sys,
 }
 

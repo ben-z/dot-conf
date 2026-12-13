@@ -300,6 +300,10 @@ fn check_and_json_are_read_only_and_track_changes_in_application_order() {
             Some(if args.contains(&"--check") { 3 } else { 0 })
         );
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["scope"], "all");
+        assert_eq!(json["skipped"][0]["scope"], "user");
+        assert_eq!(json["skipped"][0]["config"], "user.yaml");
+        assert!(json["skipped"][0].get("config_index").is_none());
         assert_eq!(json["summary"]["skipped"], 2);
         assert_eq!(json["summary"]["replace"], 1);
         assert_eq!(json["summary"]["create"], 2);
@@ -329,6 +333,49 @@ fn check_and_json_are_read_only_and_track_changes_in_application_order() {
     let json: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(json["summary"]["unchanged"], 3);
     assert_eq!(json["links"][1]["action"], "unchanged");
+}
+
+#[test]
+fn quiet_checks_and_apply_report_the_same_blockers_by_input() {
+    let f = Fixture::empty();
+    f.write(
+        "system.yaml",
+        "backup_directory: backups\nsys_symlinks:\n  missing-system: bin/tool\n",
+    );
+    f.config("user.yaml", "backups", &[("missing-user", ".vimrc")]);
+    let before = snapshot(f.root());
+    for args in [&["--check", "-q"][..], &[]] {
+        let output = f
+            .command()
+            .args(args)
+            .args(["user.yaml", "system.yaml"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let issues: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("source missing"))
+            .collect();
+        assert_eq!(issues.len(), 2, "{stderr}");
+        assert!(issues[0].contains("system.yaml") && issues[0].contains("missing-system"));
+        assert!(issues[1].contains("user.yaml") && issues[1].contains("missing-user"));
+    }
+    let output = f.run(&[
+        "--check",
+        "--json",
+        "--scope",
+        "system",
+        "user.yaml",
+        "system.yaml",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["scope"], "system");
+    assert_eq!(json["summary"]["missing"], 1);
+    assert_eq!(json["links"][0]["config"], "system.yaml");
+    assert_eq!(snapshot(f.root()), before);
 }
 
 #[test]

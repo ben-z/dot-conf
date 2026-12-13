@@ -116,19 +116,6 @@ impl Cli {
             CliScope::System => Scope::Sys,
         }
     }
-
-    fn log_level_filter(&self) -> LevelFilter {
-        match self.quiet {
-            0 => match self.verbose {
-                0 => LevelFilter::Warn,
-                1 => LevelFilter::Info,
-                2 => LevelFilter::Debug,
-                _ => LevelFilter::Trace,
-            },
-            1 => LevelFilter::Error,
-            _ => LevelFilter::Off,
-        }
-    }
 }
 
 fn main() -> ExitCode {
@@ -167,9 +154,21 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    let configs = read_configs(&cli.filenames)?;
+    let configs: Vec<_> = configs.iter().collect();
+    let scope = cli.resolved_scope();
+    if cli.dry_run || cli.check || cli.json {
+        let plan = DotConf::plan(&configs, scope)?;
+        return report::show(cli, &plan);
+    }
+    DotConf::apply_configs(&configs, scope)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_configs(files: &[PathBuf]) -> Result<Vec<DotConf>> {
     let mut configs = Vec::new();
     let mut errors = Vec::new();
-    for path in &cli.filenames {
+    for path in files {
         match DotConf::from_yaml_file(path) {
             Ok(config) => configs.push(config),
             Err(error) => {
@@ -187,25 +186,20 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("\n\n"));
     }
-    let configs: Vec<_> = configs.iter().collect();
-    let scope = cli.resolved_scope();
-    if cli.dry_run || cli.check || cli.json {
-        let plan = DotConf::plan(&configs, scope)?;
-        return report::show(cli, &plan);
-    }
-    DotConf::apply_configs(&configs, scope)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(configs)
 }
 
 fn init_logger(cli: &Cli) {
     // Module-specific RUST_LOG filters take precedence over a global filter.
     // Build from scratch for explicit flags so even -qq is respected.
-    let mut builder = if cli.verbose > 0 || cli.quiet > 0 {
-        let mut builder = env_logger::Builder::new();
-        builder.filter_level(cli.log_level_filter());
-        builder
-    } else {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+    let mut builder = env_logger::Builder::new();
+    match (cli.quiet, cli.verbose) {
+        (0, 0) => builder.parse_env(env_logger::Env::default().default_filter_or("warn")),
+        (0, 1) => builder.filter_level(LevelFilter::Info),
+        (0, 2) => builder.filter_level(LevelFilter::Debug),
+        (0, _) => builder.filter_level(LevelFilter::Trace),
+        (1, _) => builder.filter_level(LevelFilter::Error),
+        _ => builder.filter_level(LevelFilter::Off),
     };
     builder.format_timestamp(None).format_target(false).init();
 }

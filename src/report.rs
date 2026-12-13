@@ -3,7 +3,7 @@ use super::Cli;
 use crate::display::Printable;
 use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Style};
-use dot_conf::{LinkPlan, LinkPreview, LinkPreviewState, LinkScope, Scope};
+use dot_conf::{LinkPlan, LinkPreview, LinkPreviewState, LinkScope, Scope, SkippedSource};
 use serde::Serialize;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,14 @@ impl Summary {
         summary
     }
 
+    fn problems(&self) -> usize {
+        self.missing + self.blocked
+    }
+
+    fn changes(&self) -> usize {
+        self.create + self.replace
+    }
+
     fn text(&self) -> String {
         let counts = [
             (self.create, "to create"),
@@ -71,33 +79,25 @@ impl Summary {
 
 pub(super) fn show(cli: &Cli, plan: &LinkPlan) -> Result<ExitCode> {
     let summary = Summary::from_plan(plan);
-    let failed = summary.missing + summary.blocked > 0;
+    let count = summary.problems();
     if cli.json {
         print_json(cli, plan, &summary)?;
-    } else if !cli.check || cli.quiet == 0 {
+    } else if cli.check && cli.quiet > 0 {
+        let mut stderr = io::stderr().lock();
+        for (index, error) in plan.blockers() {
+            writeln!(stderr, "{}: {error:#}", cli.filenames[index].printable())?;
+        }
+    } else {
         print_text(cli, plan, &summary)?;
-    }
-    if failed {
-        if !cli.json {
-            if cli.check && cli.quiet > 0 {
-                for item in &plan.links {
-                    if let Err(error) = item.preview.ensure_applicable() {
-                        writeln!(
-                            io::stderr().lock(),
-                            "{}: {error:#}",
-                            cli.filenames[item.config_index].printable()
-                        )?;
-                    }
-                }
-                return Ok(ExitCode::FAILURE);
-            }
-            let count = summary.missing + summary.blocked;
+        if count > 0 {
             let noun = if count == 1 { "link" } else { "links" };
             anyhow::bail!("{count} {noun} cannot be applied. No files changed.");
         }
+    }
+    if count > 0 {
         return Ok(ExitCode::FAILURE);
     }
-    if cli.check && summary.create + summary.replace > 0 {
+    if cli.check && summary.changes() > 0 {
         return Ok(ExitCode::from(3));
     }
     Ok(ExitCode::SUCCESS)
@@ -187,15 +187,9 @@ fn print_text(cli: &Cli, plan: &LinkPlan, summary: &Summary) -> io::Result<()> {
             "Check missing paths relative to the YAML file, or limit those links with hosts."
         )?;
     }
-    if summary.create + summary.replace == 0
-        && summary.unchanged > 0
-        && summary.missing + summary.blocked == 0
-    {
+    if summary.changes() == 0 && summary.unchanged > 0 && summary.problems() == 0 {
         writeln!(output, "All selected links are up to date.")?;
-    } else if cli.check
-        && summary.create + summary.replace > 0
-        && summary.missing + summary.blocked == 0
-    {
+    } else if cli.check && summary.changes() > 0 && summary.problems() == 0 {
         writeln!(
             output,
             "To apply these changes, run the same command without --check."
@@ -304,42 +298,27 @@ fn print_link(output: &mut impl Write, link: &LinkPreview, layout: &Layout) -> i
     Ok(())
 }
 
-fn scope_name(scope: Scope) -> &'static str {
-    match scope {
-        Scope::All => "all",
-        Scope::User => "user",
-        Scope::Sys => "system",
-    }
-}
-
 fn print_json(cli: &Cli, plan: &LinkPlan, summary: &Summary) -> Result<()> {
     #[derive(Serialize)]
-    struct Row<'a> {
+    struct Row<'a, T> {
         config: &'a Path,
         #[serde(flatten)]
-        link: &'a LinkPreview,
+        entry: &'a T,
     }
-    #[derive(Serialize)]
-    struct Skipped<'a> {
-        config: &'a Path,
-        scope: LinkScope,
-        source: &'a Path,
-        destinations: &'a [PathBuf],
-        hosts: &'a [String],
-    }
+
     #[derive(Serialize)]
     struct Report<'a> {
         mode: &'static str,
-        scope: &'static str,
+        scope: Scope,
         hostname: Option<&'a str>,
         summary: &'a Summary,
-        links: Vec<Row<'a>>,
-        skipped: Vec<Skipped<'a>>,
+        links: Vec<Row<'a, LinkPreview>>,
+        skipped: Vec<Row<'a, SkippedSource>>,
     }
 
     let report = Report {
         mode: if cli.check { "check" } else { "dry_run" },
-        scope: scope_name(cli.resolved_scope()),
+        scope: cli.resolved_scope(),
         hostname: plan.hostname.as_deref(),
         summary,
         links: plan
@@ -347,18 +326,15 @@ fn print_json(cli: &Cli, plan: &LinkPlan, summary: &Summary) -> Result<()> {
             .iter()
             .map(|item| Row {
                 config: &cli.filenames[item.config_index],
-                link: &item.preview,
+                entry: &item.preview,
             })
             .collect(),
         skipped: plan
             .skipped
             .iter()
-            .map(|s| Skipped {
-                config: &cli.filenames[s.config_index],
-                scope: s.scope,
-                source: &s.source,
-                destinations: &s.destinations,
-                hosts: &s.hosts,
+            .map(|entry| Row {
+                config: &cli.filenames[entry.config_index],
+                entry,
             })
             .collect(),
     };

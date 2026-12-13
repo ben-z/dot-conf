@@ -81,9 +81,10 @@ jobs:
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
         run: |
-          dir="$(mktemp -d)"
+          dir="$(mktemp -d ./verify.XXXXXXXX)"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q "$ARCHIVE" -d "$dir"
+            VERIFY_DIR="$dir" pwsh -NoProfile -Command \
+              'Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:VERIFY_DIR'
             sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
           else
             tar -xzf "$ARCHIVE" -C "$dir"

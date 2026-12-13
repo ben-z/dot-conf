@@ -56,9 +56,9 @@ impl Summary {
             (
                 self.missing,
                 if self.missing == 1 {
-                    "missing source"
+                    "link missing a source"
                 } else {
-                    "missing sources"
+                    "links missing a source"
                 },
             ),
             (self.blocked, "blocked"),

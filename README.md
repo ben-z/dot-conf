@@ -170,7 +170,9 @@ dot-conf --check --json dot-conf.yaml work.yaml
 | `2` | Invalid command-line arguments |
 | `3` | `--check` found changes and no blockers |
 
-`--json` writes one object to stdout. It includes `mode`, `scope`, `hostname` (null if unused), `summary`, ordered `links`, and `skipped` sources. Each link includes its config, scope, source, destination and action. Actions are `create`, `unchanged`, `replace_file`, `replace_directory`, `replace_symlink`, `missing_source`, and `blocked`. Replacements include `backup_directory`, symlink replacements include the old `target`, and blockers include a `reason`. An error that prevents building the plan returns an object with an `error` field. Argument errors use stderr.
+`--json` writes one object to stdout. It includes `mode`, `scope`, `hostname` (null if unused), `summary`, ordered `links`, and `skipped` sources. Summary counts are per destination. One missing source with two destinations counts as two affected links.
+
+Each link includes its config, scope, source, destination and action. Actions are `create`, `unchanged`, `replace_file`, `replace_directory`, `replace_symlink`, `missing_source`, and `blocked`. Replacements include `backup_directory`, symlink replacements include the old `target`, and blockers include a `reason`. An error that prevents building the plan returns an object with an `error` field. Argument errors use stderr.
 
 ## Backups and recovery
 

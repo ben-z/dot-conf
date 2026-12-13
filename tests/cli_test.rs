@@ -379,6 +379,34 @@ fn quiet_checks_and_apply_report_the_same_blockers_by_input() {
 }
 
 #[test]
+fn one_missing_source_identifies_every_affected_link() {
+    let f = Fixture::empty();
+    f.write(
+        "config.yaml",
+        "backup_directory: backups\nsymlinks:\n  missing: [one, two]\n",
+    );
+    let before = snapshot(f.root());
+    let preview = f.run(&["-n", "config.yaml"]);
+    assert_failure(&preview);
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("2 links missing a source"));
+    for args in [&["--check", "-q", "config.yaml"][..], &["config.yaml"]] {
+        let out = f.run(args);
+        assert_failure(&out);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        let messages: Vec<_> = errors
+            .lines()
+            .filter(|line| line.contains("source missing"))
+            .collect();
+        assert_eq!(messages.len(), 2, "{errors}");
+        assert!(
+            messages[0].contains("one") && messages[1].contains("two"),
+            "{errors}"
+        );
+    }
+    assert_eq!(snapshot(f.root()), before);
+}
+
+#[test]
 fn errors_outweigh_pending_changes_and_report_every_blocker() {
     let f = Fixture::empty();
     let root = f.root();

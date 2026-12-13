@@ -120,7 +120,11 @@ impl LinkPreview {
     /// Fail when this link cannot be applied under the current credentials.
     pub fn ensure_applicable(&self) -> Result<()> {
         match &self.state {
-            LinkPreviewState::MissingSource => bail!("source missing: {}", self.source.printable()),
+            LinkPreviewState::MissingSource => bail!(
+                "source missing: {} (needed for {})",
+                self.source.printable(),
+                self.destination.printable()
+            ),
             LinkPreviewState::Blocked { reason } => {
                 bail!("{}: {}", self.destination.printable(), reason)
             }

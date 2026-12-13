@@ -11,6 +11,11 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: verify release
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -40,7 +45,7 @@ jobs:
             archive: dot-conf-x86_64-pc-windows-msvc.zip
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -69,21 +74,52 @@ jobs:
         run: |
           Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath ${{ matrix.archive }}
 
-      - name: Create checksum (unix)
-        if: runner.os != 'Windows'
-        run: shasum -a 256 ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
-
-      - name: Create checksum (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Check archive and create checksum
+        shell: bash
         env:
           ARCHIVE: ${{ matrix.archive }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 $env:ARCHIVE).Hash.ToLower()
-          "$hash  $env:ARCHIVE" | Out-File -Encoding ascii "$env:ARCHIVE.sha256"
+          dir="$(mktemp -d ./verify.XXXXXXXX)"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            pwsh -NoProfile -Command "Expand-Archive -LiteralPath '$ARCHIVE' -DestinationPath '$dir'"
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            tar -xzf "$ARCHIVE" -C "$dir"
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+          test -x "$dir/$BIN"
+          cmp "target/$TARGET/release/$BIN" "$dir/$BIN"
+
+          # Intel archives on Apple silicon need Rosetta to run.
+          if [[ "$RUNNER_ARCH:$TARGET" == ARM64:x86_64-apple-darwin ]] &&
+             ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Archive checked. Skipping execution because Rosetta is unavailable."
+            exit 0
+          fi
+          cd "$dir"
+          "./$BIN" --init
+          "./$BIN" --check dot-conf.yaml
+          printf 'backup_directory: backups\nsymlinks:\n  source: target\n' > dot-conf.yaml
+          echo new > source
+          echo old > target
+          status=0
+          "./$BIN" --check dot-conf.yaml || status=$?
+          test "$status" = 3
+          test "$(cat target)" = old
+          test ! -e backups
+          "./$BIN" -v dot-conf.yaml
+          "./$BIN" --check dot-conf.yaml
+          "./$BIN" dot-conf.yaml
+          echo updated > source
+          test "$(cat target)" = updated
+          set -- backups/*.bak
+          test "$#" = 1
+          test "$(cat "$1")" = old
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.archive }}
           path: |
@@ -94,16 +130,19 @@ jobs:
   release:
     name: publish release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Verify release checksums
+        working-directory: dist
+        run: sha256sum --check --strict -- ./*.sha256
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           fail_on_unmatched_files: true

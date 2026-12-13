@@ -1,0 +1,18 @@
+# Start with one link. Uncomment "symlinks:" and a line below, then edit
+# the source (left) and destination (right). Preview with dot-conf -n FILE.
+backup_directory: ~/.local/state/dot-conf/backups
+
+# Sources are relative to this file. Use ~/ for destinations in your home.
+# symlinks:
+#   .vimrc: ~/.vimrc
+#   nvim: ~/.config/nvim
+#   .tmux.conf:
+#     - ~/.tmux.conf
+#     - ~/.config/tmux/tmux.conf
+#   work.gitconfig:
+#     destination: ~/.gitconfig
+#     hosts: [work-laptop, workstation]
+
+# Only enable system links if you have permission to change these files.
+# sys_symlinks:
+#   example.conf: /etc/example.conf

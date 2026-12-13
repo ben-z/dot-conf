@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use tempfile::{tempdir, TempDir};
 
 struct Installer {
@@ -31,11 +32,6 @@ impl Installer {
         for directory in ["tools", "download", "payload", "temporary", "bin"] {
             fs::create_dir(root.path().join(directory)).unwrap();
         }
-        fs::copy(
-            env!("CARGO_BIN_EXE_dot-conf"),
-            root.path().join("payload/dot-conf"),
-        )
-        .unwrap();
         let archive = format!("dot-conf-{target}.tar.gz");
         executable(
             &root.path().join("tools/uname"),
@@ -45,7 +41,15 @@ impl Installer {
             &root.path().join("tools/curl"),
             r#"#!/bin/sh
 set -eu
-[ "$#" = 4 ] && [ "$1" = -fsSL ] && [ "$3" = -o ]
+while [ "$#" -gt 4 ]; do
+  case "$1" in
+    --proto|--proto-redir) [ "$2" = '=https' ] || exit 2 ;;
+    --retry|--connect-timeout) ;;
+    *) exit 2 ;;
+  esac
+  shift 2
+done
+[ "$#" = 4 ] && [ "$1" = -fsSL ] && [ "$3" = -o ] || exit 2
 printf '%s\n' "$2" >> "$DOWNLOAD_LOG"
 name="${2##*/}"
 if [ "$name" = "${FAIL_ASSET:-}" ]; then
@@ -60,20 +64,36 @@ cp "$DOWNLOAD_FIXTURES/$name" "$4"
             "#!/bin/sh\necho original\n",
         );
         let installer = Self { root, archive };
-        installer.package();
+        // All platform fixtures exercise the same real host binary. Compress
+        // it once, then give each test its own archive and checksum to modify.
+        static PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+        let payload = PAYLOAD.get_or_init(|| installer.compress_binary(0o755));
+        installer.package(payload);
         installer
     }
 
-    fn package(&self) {
+    fn compress_binary(&self, mode: u32) -> Vec<u8> {
+        let payload = self.root.path().join("payload/dot-conf");
+        fs::copy(env!("CARGO_BIN_EXE_dot-conf"), &payload).unwrap();
+        fs::set_permissions(payload, fs::Permissions::from_mode(mode)).unwrap();
         let output = Command::new("tar")
             .arg("-czf")
-            .arg(self.root.path().join("download").join(&self.archive))
+            .arg("-")
             .arg("-C")
             .arg(self.root.path().join("payload"))
             .arg("dot-conf")
             .output()
             .unwrap();
         assert_success(&output);
+        output.stdout
+    }
+
+    fn package(&self, payload: &[u8]) {
+        fs::write(
+            self.root.path().join("download").join(&self.archive),
+            payload,
+        )
+        .unwrap();
         let digest = Command::new("bash")
             .arg("-c")
             .arg("if command -v sha256sum >/dev/null; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi")
@@ -233,7 +253,7 @@ fn tampered_archive_preserves_installed_binary() {
     .unwrap();
     let output = installer.command("Linux", "x86_64").output().unwrap();
     installer.assert_preserved(&output);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("FAILED"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SHA-256 checksum failed"));
 }
 
 #[test]
@@ -248,12 +268,7 @@ fn unsupported_platform_fails_before_download() {
 #[test]
 fn non_executable_payload_preserves_installed_binary() {
     let installer = Installer::new("x86_64-unknown-linux-musl");
-    fs::set_permissions(
-        installer.root.path().join("payload/dot-conf"),
-        fs::Permissions::from_mode(0o644),
-    )
-    .unwrap();
-    installer.package();
+    installer.package(&installer.compress_binary(0o644));
     let output = installer.command("Linux", "x86_64").output().unwrap();
     installer.assert_preserved(&output);
     assert!(String::from_utf8_lossy(&output.stderr)
@@ -274,4 +289,111 @@ fn default_install_directory_is_under_home() {
     let output = Command::new(installed).arg("--version").output().unwrap();
     assert_success(&output);
     installer.assert_clean();
+}
+
+#[test]
+fn checksum_must_name_only_the_requested_archive() {
+    let installer = Installer::new("x86_64-unknown-linux-musl");
+    let checksum = installer
+        .root
+        .path()
+        .join("download")
+        .join(format!("{}.sha256", installer.archive));
+    let correct = fs::read_to_string(&checksum).unwrap();
+    let unrelated = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /dev/null\n";
+    for contents in [
+        unrelated.to_owned(),
+        format!("{correct}{unrelated}"),
+        "broken".to_string(),
+    ] {
+        fs::write(&checksum, contents).unwrap();
+        let output = installer.command("Linux", "x86_64").output().unwrap();
+        installer.assert_preserved(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("checksum") && stderr.contains(&installer.archive),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn installation_explains_how_to_use_a_directory_with_spaces() {
+    let installer = Installer::new("x86_64-unknown-linux-musl");
+    let bin = installer.root.path().join("my bin");
+    let output = installer
+        .command("Linux", "amd64")
+        .env("DOT_CONF_INSTALL_DIR", &bin)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("export PATH=") && text.contains("dot-conf --version"),
+        "{text}"
+    );
+    assert!(bin.join("dot-conf").is_file());
+    installer.assert_clean();
+}
+
+#[test]
+fn shasum_fallback_handles_a_crlf_checksum_and_a_path_already_in_path() {
+    let installer = Installer::new("aarch64-apple-darwin");
+    let root = installer.root.path();
+    let checksum = root
+        .join("download")
+        .join(format!("{}.sha256", installer.archive));
+    let line = fs::read_to_string(&checksum).unwrap();
+    let (hash, entry) = line.split_once(' ').unwrap();
+    fs::write(
+        &checksum,
+        format!("{} {}\r\n", hash.to_uppercase(), entry.trim_end()),
+    )
+    .unwrap();
+
+    // Build a minimal PATH to exercise the macOS verifier even on hosts
+    // where the GNU verifier normally wins.
+    let tools = root.join("tools");
+    for name in [
+        "bash", "shasum", "mktemp", "rm", "tar", "gzip", "install", "mkdir", "mv", "cp",
+    ] {
+        let path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file());
+        if name == "shasum" && path.is_none() {
+            return;
+        }
+        std::os::unix::fs::symlink(path.unwrap(), tools.join(name)).unwrap();
+    }
+    let output = installer
+        .command("Darwin", "aarch64")
+        .env(
+            "PATH",
+            std::env::join_paths([tools, root.join("bin")]).unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("export PATH="));
+    installer.assert_clean();
+}
+
+#[test]
+fn installer_rejects_a_destination_directory_before_downloading() {
+    let installer = Installer::new("x86_64-unknown-linux-musl");
+    let root = installer.root.path();
+    fs::create_dir(root.join("other")).unwrap();
+    fs::create_dir(root.join("other/dot-conf")).unwrap();
+    let output = installer
+        .command("Linux", "x86_64")
+        .env("DOT_CONF_INSTALL_DIR", root.join("other"))
+        .output()
+        .unwrap();
+    installer.assert_preserved(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is a directory"));
+    assert!(!root.join("downloads.log").exists());
+    assert_eq!(
+        fs::read_dir(root.join("other/dot-conf")).unwrap().count(),
+        0
+    );
 }
